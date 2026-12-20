@@ -14,16 +14,16 @@ For a Kali Linux pentest box. This one is focused entirely on tooling: recon and
    ```sh
    cd Kali_Setup
    ```
-2. Make it executable.
-   ```sh
-   chmod +x Kali_Setup.sh
-   ```
-3. Run the script as your normal user, not with `sudo`. It elevates internally only for the commands that need it.
+2. Run the script as your normal user, not with `sudo`. It elevates internally only for the commands that need it.
    ```sh
    ./Kali_Setup.sh
    ```
-4. Let it run. It's safe to stop and re-run at any point: existing git clones get pulled instead of re-cloned, existing packages get skipped, and nothing gets duplicated.
-5. Reboot when it asks.
+3. Let it run. It's safe to stop and re-run at any point: existing git clones get pulled instead of re-cloned, existing packages get skipped, and nothing gets duplicated. If it fails it names the section, line and command, which matters here, there are 24 sections.
+4. Reboot when it asks.
+
+The script is committed executable, so there's no `chmod +x` step. It's also fully standalone, no `source`, no data files, nothing read from elsewhere in the repo, so copying just `Kali_Setup.sh` onto a machine works as well as cloning.
+
+Afterwards, keep the box current with [`Kali_Update.sh`](Kali_Update.sh) in this folder, see [`UPDATING.md`](../UPDATING.md). That matters more here than on the desktop targets: apt alone misses the ~35 git clones under `/opt`, the pipx venvs, the exploit database and the pinned release artifacts, which are exactly the parts that hurt when they go stale on a pentest box.
 
 ## What you get
 
@@ -41,9 +41,9 @@ For a Kali Linux pentest box. This one is focused entirely on tooling: recon and
 
 **Recon and enumeration tools.** gobuster, sslscan, nikto, joomscan, wpscan, smbmap, enum4linux, dnsrecon, odat, ffuf, nbtscan, nmap, onesixtyone, oscanner, smbclient, snmp, sipvicious, tnscmd10g, whatweb, smtp-user-enum, nishang, finalrecon, feroxbuster, redis-tools, wkhtmltopdf, crunch, nmapAutomator, naabu, and AutoRecon, basically everything you'd reach for during the recon phase of an engagement.
 
-**Exploitation tools.** searchsploit and exploitdb, impacket (both the apt `impacket-scripts` package and the pip library, they're not duplicates of each other, one's the CLI tools and the other's what you `import` in your own scripts), pwntools, and CyberChef.
+**Exploitation tools.** searchsploit and exploitdb, impacket (both `impacket-scripts` for the CLI tools and `python3-impacket` for what you `import` in your own scripts, they're not duplicates), pwntools, and CyberChef.
 
-**Python libraries for scripting.** termcolor, badchars, requests, dnspython, psutil, and xlrd (that last one is specifically a Windows-Exploit-Suggester dependency).
+**Python libraries for scripting**, all from Kali's own `python3-*` packages rather than pip: termcolor, requests, dnspython, psutil, pwntools, impacket, and xlrd (that last one is specifically a Windows-Exploit-Suggester dependency). `badchars` is the one with no Kali package at all, so it comes from pipx. See the notes below for why this changed.
 
 **A privilege-escalation script tree**, cloned under `/opt/__PRIV_ESC/`: linPEAS/winPEAS, LinEnum, linux-exploit-suggester, Watson, Sherlock, PowerSploit, SharpUp, Seatbelt, and about 15 more Windows and Linux priv-esc references, organized into `_LINUX` and `_WINDOWS` subfolders.
 
@@ -57,6 +57,8 @@ For a Kali Linux pentest box. This one is focused entirely on tooling: recon and
 
 > **Note**
 > linPEAS and winPEAS pin a specific PEASS-ng release tag and verify each download's sha256 before using it, rather than pulling from GitHub's `/releases/latest/` redirect. PEASS-ng doesn't publish its own checksums for these files (checked directly, no `.sha256`/`SHASUMS` asset exists in its releases), so the hashes checked against are ones this repo computed itself at pin time, not a vendor-published guarantee, they still catch a corrupted download or an unexpected change to the pinned release. Bumping to a newer release means updating both the tag and the four hashes together.
+>
+> That claim used to be true only on a first run. Each download went straight to its final filename and the whole step was guarded on that filename existing, so an interrupted transfer left a truncated file in place and every later run skipped both the re-download *and* the checksum, using the bad file unverified from then on. Downloads now land in a `.part` file and are only moved into place once the hash matches, so the verification holds on re-runs too.
 
 > **Note**
 > Every other tool in the priv-esc tree and payload/recon scripts sections (25+ git clones) intentionally floats on each upstream repo's default branch, unpinned, and re-pulls on every re-run. That's a deliberate choice, not an oversight: these are living pentest tools that need new CVEs, modules, and fixes to stay useful for real engagements, and pinning 25+ single-maintainer repos to fixed commits would mean this script's freshness turns into manual upkeep forever. The tradeoff: a compromised upstream commit on any of them would get pulled in silently on the next run, same as it would with a manual `git pull` on any of these tools outside this script.
@@ -65,7 +67,16 @@ For a Kali Linux pentest box. This one is focused entirely on tooling: recon and
 > SecLists is installed once through `git clone` and kept current on re-runs. There used to be a second, duplicate copy installed through apt too, that's gone now.
 
 > **Note**
-> Ghostty being installed via Snap means this script installs `snapd` too, the only place in this script that touches Snap at all. That's new infrastructure beyond the usual apt, added specifically because it's the only Linux install option for Ghostty that Ghostty's own project describes as built by their own CI rather than a third party, every other option (a community apt script, an AppImage) carries an explicit tampering-risk warning from Ghostty's own docs.
+> Ghostty being installed via Snap means this script installs `snapd` too, still the only place in this script that touches Snap. That's new infrastructure beyond the usual apt, added specifically because it's the only Linux install option for Ghostty that Ghostty's own project describes as built by their own CI rather than a third party, every other option (a community apt script, an AppImage) carries an explicit tampering-risk warning from Ghostty's own docs.
 
 > **Note**
-> Ghostty's defaults only get set the first time, `configure_ghostty_defaults` in `lib/common.sh` checks `~/.config/ghostty/config` for each key it writes (`theme`, `window-width`, `window-height`) and leaves any you've since set by hand alone, filling in only the ones that are missing.
+> Ghostty's defaults only get set the first time, `configure_ghostty_defaults` (defined inside the script) checks `~/.config/ghostty/config` for each key it writes (`theme`, `window-width`, `window-height`) and leaves any you've since set by hand alone, filling in only the ones that are missing.
+
+> **Note**
+> **This script used to abort partway through on current Kali.** Every `pip install` ran as `sudo python3 -m pip install`, which Kali now refuses outright because its system Python is marked externally-managed (PEP 668). Under `set -e` the first one killed the run around section 12 of 24, so half the toolchain never installed. Checking each package against Kali's own `kali-rolling` index turned out to resolve most of it: `xlrd`, `termcolor`, `requests`, `dnspython`, `psutil`, `pwntools`, `impacket` and `autorecon` are all packaged by Kali and now come from apt. Only `badchars` and `pwncat` are left, via `pipx`, unprivileged.
+
+> **Note**
+> **`pwncat` is a name collision worth knowing about.** Kali ships a package called `pwncat`, but it's [cytopia/pwncat](https://github.com/cytopia/pwncat), "netcat on steroids", not [calebstewart/pwncat](https://github.com/calebstewart/pwncat), the post-exploitation platform this script installs. Installing the apt package would silently give you a different tool under the right name, so this one stays on pipx deliberately.
+
+> **Note**
+> If a run fails, it names the section, line and command, and every later section was skipped. Fix the cause and re-run. Set `SKIP_DISTRO_CHECK=1` to run this somewhere that isn't Kali.

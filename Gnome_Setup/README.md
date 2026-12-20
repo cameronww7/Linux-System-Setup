@@ -14,16 +14,16 @@ For a Debian or Ubuntu-family machine running GNOME. Installs dev tools, Brave, 
    ```sh
    cd Gnome_Setup
    ```
-2. Make it executable.
-   ```sh
-   chmod +x Gnome_Setup.sh
-   ```
-3. Run the script as your normal user, not with `sudo`. It elevates internally only for the commands that need it.
+2. Run the script as your normal user, not with `sudo`. It elevates internally only for the commands that need it.
    ```sh
    ./Gnome_Setup.sh
    ```
-4. Let it run. It's safe to stop and re-run at any point, every step checks whether it's already done first.
-5. Reboot when it asks.
+3. Let it run. It's safe to stop and re-run at any point, every step checks whether it's already done first. If it fails it names the section, line and command that failed.
+4. Reboot when it asks.
+
+The script is committed executable, so there's no `chmod +x` step. It's also fully standalone, no `source`, no data files, nothing read from elsewhere in the repo, so copying just `Gnome_Setup.sh` onto a machine works as well as cloning.
+
+Afterwards, keep the machine current with [`Gnome_Update.sh`](Gnome_Update.sh) in this folder, see [`UPDATING.md`](../UPDATING.md). That matters here because a plain `apt upgrade` misses Slack, Obsidian and Ghostty (snaps) and Discord (a bare `.deb` with no repo behind it).
 
 ## What you get
 
@@ -34,7 +34,7 @@ For a Debian or Ubuntu-family machine running GNOME. Installs dev tools, Brave, 
 **The daily-driver apps:**
 
 - **Discord**, for gaming and community voice or text chat.
-- **Slack**, for work chat.
+- **Slack**, for work chat, from Slack's verified Snap. Their packagecloud apt repo is genuinely Slack-owned but isn't documented anywhere on slack.com, and its own GPG page contradictorily claims the repo has no signing keys, so this follows what Slack actually documents instead.
 - **Visual Studio Code**, my everyday code editor, installed from Microsoft's official apt repo.
 - **ProtonVPN**, for a VPN connection you can trust.
 - **Spotify**, for music.
@@ -45,7 +45,7 @@ For a Debian or Ubuntu-family machine running GNOME. Installs dev tools, Brave, 
 
 **Terminal-Customization.** Cloned to `/opt/Terminal-Customization` so it's ready to go, but nothing from it gets configured or run automatically. See the root README for how that's wired up.
 
-**Favorites pinned to the GNOME dash.** Brave, Ghostty, Discord, Slack, Spotify, ProtonVPN, Signal, and VS Code get pinned automatically, merged into whatever's already pinned there rather than replacing the list, so it never removes an app you've pinned yourself. Each `.desktop` ID is checked against the real installed package rather than guessed, apt, Flatpak, and Snap don't agree on how to name the same app's `.desktop` file (Ghostty's Snap build registers as `ghostty_ghostty.desktop`, not `ghostty.desktop`, for example). Only does anything if you're actually running this in a GNOME session, skips quietly otherwise.
+**Favorites pinned to the GNOME dash.** Brave, Ghostty, Discord, Slack, Spotify, ProtonVPN, Signal, Obsidian and VS Code get pinned automatically, merged into whatever's already pinned there rather than replacing the list, so it never removes an app you've pinned yourself. apt and Snap don't agree on how to name the same app's `.desktop` file (Ghostty's Snap registers as `ghostty_ghostty.desktop`, not `ghostty.desktop`). The apt-derived IDs were checked against real packages; `slack_slack.desktop` and `obsidian_obsidian.desktop` follow snapd's documented convention but haven't been confirmed on a live install yet, since both apps only just moved to Snap. A wrong ID pins a dead launcher and nothing worse. Only does anything in an actual GNOME session, skips quietly otherwise.
 
 **A `~/Dev` folder**, a plain, empty folder in your home directory for your own projects. It's separate from `/opt`, which is where this script clones its own tools, `~/Dev` is yours to fill with whatever you're working on.
 
@@ -66,12 +66,24 @@ For a Debian or Ubuntu-family machine running GNOME. Installs dev tools, Brave, 
 > Claude Code installs via a user-owned npm prefix (`~/.npm-global`), not `sudo npm install -g`. A sudo'd npm install runs that package's (and its dependencies') postinstall scripts as root, more privilege than an npm install needs. The PATH addition lives in an `/etc/profile.d` drop-in rather than your shell rc file, consistent with this repo's shell customization staying out of Terminal-Customization's territory.
 
 > **Note**
-> Ghostty being installed via Snap means this script installs `snapd` too, the only place in this script that touches Snap at all. That's new infrastructure beyond the usual apt/Flatpak, added specifically because it's the only Linux install option for Ghostty that Ghostty's own project describes as built by their own CI rather than a third party, every other option (a community apt script, an AppImage) carries an explicit tampering-risk warning from Ghostty's own docs.
+> Snap is used for Ghostty, Slack and Obsidian, so this script installs `snapd`. That's new infrastructure beyond the usual apt/Flatpak, added specifically because it's the only Linux install option for Ghostty that Ghostty's own project describes as built by their own CI rather than a third party, every other option (a community apt script, an AppImage) carries an explicit tampering-risk warning from Ghostty's own docs.
 
 > **Note**
-> Favorites pinning (`pin_gnome_favorites` in `lib/common.sh`) only does anything if `gsettings` can actually reach a GNOME Shell session, it warns and skips rather than failing the script if you're running this over SSH or from a bare TTY before your first graphical login. Run the script again from an actual desktop session afterward if that happens and you still want the pins.
+> Favorites pinning (`pin_gnome_favorites`, defined inside the script) only does anything if `gsettings` can actually reach a GNOME Shell session, it warns and skips rather than failing the script if you're running this over SSH or from a bare TTY before your first graphical login. Run the script again from an actual desktop session afterward if that happens and you still want the pins.
 
 > **Note**
-> Ghostty's defaults only get set the first time, `configure_ghostty_defaults` in `lib/common.sh` checks `~/.config/ghostty/config` for each key it writes (`theme`, `window-width`, `window-height`) and leaves any you've since set by hand alone, filling in only the ones that are missing.
+> Ghostty's defaults only get set the first time, `configure_ghostty_defaults` (defined inside the script) checks `~/.config/ghostty/config` for each key it writes (`theme`, `window-width`, `window-height`) and leaves any you've since set by hand alone, filling in only the ones that are missing.
+
+> **Note**
+> **Spotify was broken here and is now fixed.** This script fetched signing key `5E3C45D7B312C643`, but Spotify's apt repo is signed by `5384CE82BA52C83A`. The old key is still downloadable, so nothing failed at fetch time, the repo just couldn't be verified at `apt-get update`. Found by fetching the repo's own `InRelease` and reading which key actually signed it, which is now the check applied to every repo this script adds.
+
+> **Note**
+> Brave, VS Code and Signal now install via deb822 `.sources` files rather than one-line `.list` entries, because all three vendors migrated their published instructions and Brave's own installer deletes the legacy `.list`. Brave and Signal publish the file, so it's fetched verbatim; Microsoft documents the stanza but doesn't host the file, so that one is written out. Each step removes the superseded `.list`, since having both produces duplicate-source warnings.
+
+> **Note**
+> Claude Code comes from Anthropic's apt repo now, not npm. That deleted the whole `$HOME/.npm-global` prefix and `/etc/profile.d` PATH drop-in this script used to carry purely to avoid `sudo npm install -g`. `nodejs`/`npm` are still installed, but as general dev tools, nothing here depends on them.
+
+> **Note**
+> If a run fails, it names the section, line and command, and every later section was skipped. Fix the cause and re-run. Set `SKIP_DISTRO_CHECK=1` to run this somewhere that isn't Debian/Ubuntu.
 
 Atom, the VirtualBox guest additions, and a hardcoded Go 1.16 install used to be part of this script. They're gone now: Atom is discontinued, VirtualBox wasn't actually in use, and Go is better installed straight from apt if you ever need it.
