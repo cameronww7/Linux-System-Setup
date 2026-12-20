@@ -68,7 +68,6 @@ SUDOERS_DROPIN="/etc/sudoers.d/99-linux-system-setup"
 # operations against a dozen different vendors, and a single transient DNS or
 # TLS blip would otherwise abort the whole run under `set -e`.
 CURL_OPTS=(-fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 15 --max-time 600)
-WGET_OPTS=(--tries=3 --timeout=30 --retry-connrefused)
 
 # Without this, a git clone or pull against a repo that has been renamed,
 # deleted, or made private stops and waits forever on a `Username for
@@ -439,7 +438,11 @@ PYEOF
 # after the fact, and a config that already sets, say, a theme but no window
 # size still picks up the window size on a re-run.
 configure_ghostty_defaults() {
-    local config_dir="${HOME:?HOME is not set}/.config/ghostty" config_file="$config_dir/config"
+    # Two separate `local` statements on purpose: within a single one,
+    # config_dir is not yet assigned when config_file is expanded, which
+    # silently produced config_file="/config".
+    local config_dir="${HOME:?HOME is not set}/.config/ghostty"
+    local config_file="$config_dir/config"
     mkdir -p "$config_dir"
     [[ -f "$config_file" ]] || touch "$config_file"
 
@@ -828,11 +831,16 @@ if [[ ! -x "$SIGNAL_BIN" ]]; then
     # trust, and so a pre-existing copy of the key can't make this pass.
     log_info "Verifying Signal AppImage signature"
     export GNUPGHOME="$signal_tmp/gnupg"
-    mkdir -m 0700 -p "$GNUPGHOME"
+    mkdir -p "$GNUPGHOME"
+    chmod 0700 "$GNUPGHOME"
     gpg --batch --quiet --import "$signal_tmp/appimage.asc"
-    if ! gpg --batch --status-fd 1 --verify \
-            "$signal_tmp/signal.AppImage.gpg" "$signal_tmp/signal.AppImage" 2>/dev/null \
-            | grep -q "VALIDSIG $SIGNAL_KEY_FPR"; then
+    # Fed via <<< rather than a pipe: under `set -o pipefail`, `cmd | grep -q`
+    # can report 141 even on a successful match, because grep exits as soon as
+    # it matches and SIGPIPEs gpg. That would turn a good signature into a
+    # spurious "refusing to install".
+    signal_status="$(gpg --batch --status-fd 1 --verify \
+        "$signal_tmp/signal.AppImage.gpg" "$signal_tmp/signal.AppImage" 2>/dev/null || true)"
+    if ! grep -q "VALIDSIG $SIGNAL_KEY_FPR" <<<"$signal_status"; then
         unset GNUPGHOME
         rm -rf "$signal_tmp"
         log_error "Signal AppImage signature did not verify against $SIGNAL_KEY_FPR, refusing to install it"
@@ -992,7 +1000,7 @@ clone_terminal_customization
 # ---------------------------------------------------------------------------
 # 8. ~/Dev folder
 # ---------------------------------------------------------------------------
-section 8 "~/Dev folder"
+section 8 "Dev folder (in $HOME)"
 # A blank slate for your own projects. Deliberately separate from /opt
 # (reserved for the tool installs this script itself manages), so nothing
 # you create here is ever at risk of being touched by a future re-run.

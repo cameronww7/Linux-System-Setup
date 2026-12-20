@@ -1,0 +1,73 @@
+name: Lint shell scripts
+
+# These scripts provision real machines and mostly can't be exercised in CI
+# without a privileged container per distro, so this is a static gate only:
+# it catches syntax errors and the class of quoting/expansion bugs shellcheck
+# is good at, and makes no claim about whether a run would actually succeed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Check syntax (bash -n)
+        run: |
+          status=0
+          for f in */*.sh; do
+            if bash -n "$f"; then
+              echo "ok      $f"
+            else
+              echo "FAILED  $f"
+              status=1
+            fi
+          done
+          exit $status
+
+      - name: shellcheck
+        run: shellcheck --severity=warning --shell=bash */*.sh
+
+      - name: Scripts must stay standalone
+        # The whole point of the current layout is that one .sh is runnable on
+        # its own. A reintroduced `source` or a path computed relative to the
+        # repo would silently undo that, and nothing else would notice.
+        run: |
+          if grep -nE '^\s*(source|\.)\s+"?\$' */*.sh; then
+            echo "::error::A script sources something at runtime. These are meant to be standalone."
+            exit 1
+          fi
+          if grep -nE 'REPO_ROOT|SCRIPT_DIR' */*.sh; then
+            echo "::error::A script derives a repo path. These are meant to be standalone."
+            exit 1
+          fi
+          echo "all scripts are self-contained"
+
+      - name: Executable bit must be set
+        # Every README now tells you to run these directly instead of via
+        # chmod +x, so a non-executable file in git would break the documented
+        # instructions.
+        run: |
+          status=0
+          for f in */*.sh; do
+            mode=$(git ls-files -s -- "$f" | cut -d' ' -f1)
+            if [ "$mode" != "100755" ]; then
+              echo "FAILED  $f is $mode, expected 100755"
+              status=1
+            else
+              echo "ok      $f"
+            fi
+          done
+          exit $status

@@ -67,7 +67,6 @@ SUDOERS_DROPIN="/etc/sudoers.d/99-linux-system-setup"
 # operations against a dozen different vendors, and a single transient DNS or
 # TLS blip would otherwise abort the whole run under `set -e`.
 CURL_OPTS=(-fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 15 --max-time 600)
-WGET_OPTS=(--tries=3 --timeout=30 --retry-connrefused)
 
 # Without this, a git clone or pull against a repo that has been renamed,
 # deleted, or made private stops and waits forever on a `Username for
@@ -431,7 +430,11 @@ PYEOF
 # after the fact, and a config that already sets, say, a theme but no window
 # size still picks up the window size on a re-run.
 configure_ghostty_defaults() {
-    local config_dir="${HOME:?HOME is not set}/.config/ghostty" config_file="$config_dir/config"
+    # Two separate `local` statements on purpose: within a single one,
+    # config_dir is not yet assigned when config_file is expanded, which
+    # silently produced config_file="/config".
+    local config_dir="${HOME:?HOME is not set}/.config/ghostty"
+    local config_file="$config_dir/config"
     mkdir -p "$config_dir"
     [[ -f "$config_file" ]] || touch "$config_file"
 
@@ -910,7 +913,7 @@ clone_terminal_customization
 # ---------------------------------------------------------------------------
 # 8. ~/Dev folder
 # ---------------------------------------------------------------------------
-section 8 "~/Dev folder"
+section 8 "Dev folder (in $HOME)"
 # A blank slate for your own projects. Deliberately separate from /opt
 # (reserved for the tool installs this script itself manages), so nothing
 # you create here is ever at risk of being touched by a future re-run.

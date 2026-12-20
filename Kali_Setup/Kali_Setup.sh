@@ -397,7 +397,11 @@ snap_install_if_missing() {
 # after the fact, and a config that already sets, say, a theme but no window
 # size still picks up the window size on a re-run.
 configure_ghostty_defaults() {
-    local config_dir="${HOME:?HOME is not set}/.config/ghostty" config_file="$config_dir/config"
+    # Two separate `local` statements on purpose: within a single one,
+    # config_dir is not yet assigned when config_file is expanded, which
+    # silently produced config_file="/config".
+    local config_dir="${HOME:?HOME is not set}/.config/ghostty"
+    local config_file="$config_dir/config"
     mkdir -p "$config_dir"
     [[ -f "$config_file" ]] || touch "$config_file"
 
@@ -578,7 +582,9 @@ apt_write_sources() {
 # the resulting binary.
 pipx_install_if_missing() {
     local pkg="$1" install_spec="${2:-$1}"
-    if pipx list --short 2>/dev/null | awk '{print $1}' | grep -qxF "$pkg"; then
+    # <<< rather than a pipe into grep -q: under pipefail that pipeline can
+    # report 141 even on a match, since grep exits early and SIGPIPEs awk.
+    if grep -qxF "$pkg" <<<"$(pipx list --short 2>/dev/null | awk '{print $1}')"; then
         log_info "$pkg already installed (pipx), skipping"
     else
         log_info "Installing (pipx): $pkg"
@@ -1027,7 +1033,7 @@ fi
 # ---------------------------------------------------------------------------
 # 20. ~/HACKING working directory
 # ---------------------------------------------------------------------------
-section 20 "~/HACKING working directory"
+section 20 "HACKING working directory (in $HOME)"
 # Scratch space for whatever engagement you're currently working on, loot,
 # scan output, notes, anything. 2775 (group-writable, setgid) matches the
 # same reasoning as /opt in ensure_opt_dir: usable without needing sudo for
@@ -1037,7 +1043,7 @@ install -d -m 2775 "$HOME/HACKING"
 # ---------------------------------------------------------------------------
 # 21. ~/Dev folder
 # ---------------------------------------------------------------------------
-section 21 "~/Dev folder"
+section 21 "Dev folder (in $HOME)"
 # A blank slate for your own scripts and projects that aren't tied to a
 # specific engagement, deliberately separate from both ~/HACKING (scratch
 # space for engagement work) and /opt (reserved for the tool installs this
