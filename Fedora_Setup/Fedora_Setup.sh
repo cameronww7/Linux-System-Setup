@@ -59,6 +59,23 @@ TERMINAL_CUSTOMIZATION_REPO="https://github.com/cameronww7/Terminal-Customizatio
 TERMINAL_CUSTOMIZATION_DIR="/opt/Terminal-Customization"
 SUDOERS_DROPIN="/etc/sudoers.d/99-linux-system-setup"
 
+# --- network defaults ------------------------------------------------------
+# Every fetch in this script goes through these. Defined once as arrays and
+# expanded at each call site rather than repeated inline, so there's one place
+# to change the retry policy.
+#
+# Retries matter more than they look: this script is almost entirely network
+# operations against a dozen different vendors, and a single transient DNS or
+# TLS blip would otherwise abort the whole run under `set -e`.
+CURL_OPTS=(-fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 15 --max-time 600)
+WGET_OPTS=(--tries=3 --timeout=30 --retry-connrefused)
+
+# Without this, a git clone or pull against a repo that has been renamed,
+# deleted, or made private stops and waits forever on a `Username for
+# 'https://github.com':` prompt instead of failing. Exported because it has
+# to reach the git subprocesses, not just this shell.
+export GIT_TERMINAL_PROMPT=0
+
 # --- general helpers -------------------------------------------------------
 # Everything in this section is distro-agnostic and also appears in
 # Gnome_Setup.sh and Kali_Setup.sh. See the note in the header about why
@@ -176,46 +193,58 @@ LECTURE_ART
     fi
 }
 
-# Installs flatpak itself if it's not present, then adds the Flathub remote
-# if it's missing. Flathub specifically, rather than some other flatpak
-# remote, because it's the de facto default: it's where nearly every app
-# that publishes a flatpak actually publishes it, and it's the one every
-# flatpak_install_if_missing call in this script assumes exists.
-# Called internally by flatpak_install_if_missing, no need to call this one
-# directly.
-ensure_flatpak_flathub() {
-    command_exists flatpak || {
-        log_info "Installing flatpak"
-        sudo dnf install -y flatpak
-    }
-    if ! flatpak remote-list 2>/dev/null | grep -q '^flathub'; then
-        log_info "Adding Flathub remote"
-        sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+# Installs snapd if it's not present, then makes classic-confinement snaps
+# actually work. Two things Fedora doesn't give you for free the way
+# Debian/Ubuntu do, both confirmed by testing directly:
+#   - Fedora doesn't wire up the /snap -> /var/lib/snapd/snap symlink. snapd
+#     installs and runs fine without it, but every classic snap fails to
+#     resolve its own libraries until that symlink exists.
+#   - A freshly installed snapd needs a moment to finish first-boot
+#     "seeding" before it will accept any install. Skip the wait and
+#     `snap install` fails with "too early for operation, device not yet
+#     seeded". `snap wait system seed.loaded` blocks until it's safe and
+#     returns immediately if seeding already finished.
+#
+# Snap on Fedora is new to this script. It's here because three apps
+# (Slack, Spotify, Obsidian) publish no Fedora-native package at all and
+# their own vendors point at Snap as the supported Linux route. See each
+# call site for the specific reasoning. Called internally by
+# snap_install_if_missing.
+ensure_snapd() {
+    if ! command_exists snap; then
+        log_info "Installing snapd"
+        sudo dnf install -y snapd
+        sudo systemctl enable --now snapd.socket
     fi
+    # -e follows symlinks, so a dangling /snap symlink would read as "exists"
+    # and get skipped while classic snaps still fail. -L catches that case.
+    if [[ ! -e /snap && ! -L /snap ]]; then
+        log_info "Linking /snap -> /var/lib/snapd/snap (Fedora needs this for classic snaps)"
+        sudo ln -s /var/lib/snapd/snap /snap
+    fi
+    sudo snap wait system seed.loaded
 }
 
-# Fallback install path for apps that don't publish a native dnf package for
-# Fedora (checked case by case in each caller, search this file for "Flatpak"
-# to see exactly which apps and why).
-# $1 = flatpak app id. $2 (optional) = the binary name that app's official
-# installer normally puts on $PATH (e.g. "discord", "slack"). When given,
-# checked via command_exists first so a copy installed some other way (the
-# vendor's own .rpm, a manual download, a snap) is recognized instead of
-# Flatpak installing a second, separate copy alongside it. A flatpak install
-# exports its own launcher through flatpak, not onto $PATH, so this check
-# and the flatpak-list check below don't overlap or double-count.
-flatpak_install_if_missing() {
-    local app_id="$1" bin_name="${2:-}"
+# Install path for apps with no Fedora-native package. $1 = snap name,
+# $2 (optional) = the binary name the app's own installer normally puts on
+# $PATH, checked first so a copy installed some other way isn't duplicated.
+# The "already installed" check queries snapd directly rather than using
+# $2/command_exists for that half of the job: a snap's binary only reaches
+# $PATH via a profile.d script a running shell hasn't re-sourced, so
+# command_exists would wrongly report "not installed" immediately after a
+# successful install in the same run.
+snap_install_if_missing() {
+    local snap_name="$1" bin_name="${2:-}"
     if [[ -n "$bin_name" ]] && command_exists "$bin_name"; then
-        log_info "$bin_name already installed outside flatpak, skipping $app_id"
+        log_info "$bin_name already installed outside snap, skipping $snap_name"
         return
     fi
-    ensure_flatpak_flathub
-    if flatpak list --app --columns=application 2>/dev/null | grep -qxF "$app_id"; then
-        log_info "$app_id already installed (flatpak), skipping"
+    ensure_snapd
+    if snap list "$snap_name" &>/dev/null; then
+        log_info "$snap_name already installed (snap), skipping"
     else
-        log_info "Installing $app_id via flatpak"
-        sudo flatpak install -y flathub "$app_id"
+        log_info "Installing $snap_name via snap"
+        sudo snap install --classic "$snap_name"
     fi
 }
 
@@ -499,21 +528,27 @@ sudo dnf autoremove -y
 # (libpcap-devel in particular is a common one for anything touching packet
 # capture).
 log_info "Base dev tools"
-dnf_install_if_missing curl git perl python3 python3-pip man-pages libpcap-devel
+# nodejs/npm used to be installed further down as a dependency of Claude
+# Code, which now comes from Anthropic's dnf repo and needs neither. They're
+# listed here instead so they're still present, but as a deliberate dev-tool
+# choice rather than a leftover of an install method that's gone.
+dnf_install_if_missing curl git perl python3 python3-pip man-pages libpcap-devel nodejs npm
 dnf_group_install "development-tools"
 
 # ---------------------------------------------------------------------------
 # 3. Browsers
 # ---------------------------------------------------------------------------
 log_info "Brave browser"
-dnf_write_repo_if_absent /etc/yum.repos.d/brave-browser.repo \
-"[brave-browser]
-name=Brave Browser
-baseurl=https://brave-browser-rpm-release.s3.brave.com/x86_64/
-enabled=1
-gpgcheck=1
-gpgkey=https://brave-browser-rpm-release.s3.brave.com/brave-core.asc" \
-"https://brave-browser-rpm-release.s3.brave.com/brave-core.asc"
+# Brave publishes the .repo file itself, so it's fetched rather than
+# transcribed. The vendor file uses $basearch, where this script previously
+# hardcoded x86_64, so this also makes the repo correct on aarch64.
+if [[ ! -f /etc/yum.repos.d/brave-browser.repo ]]; then
+    log_info "Adding Brave dnf repo from vendor"
+    sudo rpm --import https://brave-browser-rpm-release.s3.brave.com/brave-core.asc
+    sudo curl "${CURL_OPTS[@]}" -o /etc/yum.repos.d/brave-browser.repo \
+        https://brave-browser-rpm-release.s3.brave.com/brave-browser.repo
+    sudo dnf makecache -y
+fi
 dnf_install_if_missing brave-browser
 
 # ---------------------------------------------------------------------------
@@ -545,11 +580,29 @@ dnf_install_if_missing brave-browser
 #     equivalent to a native package's unrestricted access, but not a
 #     rubber stamp either, know what's actually granted before calling
 #     Flatpak "the safe choice."
-log_info "Discord (no official rpm, using Flatpak, requests --device=all + unrestricted x11)"
-flatpak_install_if_missing com.discordapp.Discord discord
+log_info "Discord (first-party rpm)"
+# Discord now publishes a real .rpm, which it didn't when this script was
+# written, so this no longer has to go through Flatpak. Confirmed the rpm
+# endpoint resolves to a genuine first-party artifact.
+#
+# No signature or checksum is published for it, same as the .deb on the apt
+# targets, so HTTPS transport is the ceiling of verification available here.
+# That's a statement of fact about what Discord publishes, not an oversight.
+# No gpgkey argument is passed below for exactly that reason.
+#
+# There's no Discord repo either, so this never sees an apt/dnf-style
+# upgrade: the desktop client self-updates in place instead.
+dnf_install_rpm_url_if_missing discord "https://discord.com/api/download?platform=linux&format=rpm"
 
-log_info "Slack (no stable versioned rpm URL from Slack, using Flatpak, requests --device=all)"
-flatpak_install_if_missing com.slack.Slack slack
+log_info "Slack (no dnf repo from Slack, using the vendor's verified Snap)"
+# Slack publishes no dnf repo. It offers a direct .rpm, but that's an .el8
+# build and Slack's stated support matrix is "Ubuntu and RHEL", which doesn't
+# include Fedora. The Snap comes from Slack's own verified store account, is
+# linked from slack.com/downloads/linux, and auto-updates.
+#
+# Deliberately not the Flatpak this used to use: that listing is explicitly
+# unverified and disclaims any affiliation with Slack.
+snap_install_if_missing slack slack
 
 log_info "Visual Studio Code"
 dnf_write_repo_if_absent /etc/yum.repos.d/vscode.repo \
@@ -571,7 +624,7 @@ log_info "ProtonVPN"
 # be looking at stale cache and fail to find the actual app package.
 fedora_ver="$(rpm -E %fedora)"
 dnf_install_rpm_url_if_missing protonvpn-stable-release \
-    "https://repo.protonvpn.com/fedora-${fedora_ver}-stable/protonvpn-stable-release/protonvpn-stable-release-1.0.4-1.noarch.rpm" \
+    "https://repo.protonvpn.com/fedora-${fedora_ver}-stable/protonvpn-stable-release/protonvpn-stable-release-1.0.5-1.noarch.rpm" \
     "https://repo.protonvpn.com/fedora-${fedora_ver}-stable/public_key.asc"
 log_info "Refreshing package metadata for the new ProtonVPN repo"
 # Not silenced with &>/dev/null on purpose: this hits every enabled repo
@@ -587,27 +640,123 @@ dnf_install_if_missing proton-vpn-gnome-desktop
 # (GPU access, not full device access), filesystem grants are read-only
 # and limited to Music/Pictures, and it uses the safer "fallback-x11"
 # socket instead of unconditional x11.
-log_info "Spotify (no official Fedora repo, using Flatpak, narrowly scoped permissions)"
-flatpak_install_if_missing com.spotify.Client spotify
+log_info "Spotify (no Fedora package exists, using the vendor's official Snap)"
+# Spotify publishes no rpm and no dnf repo at all (repository.spotify.com has
+# no rpm path). Its own download page lists exactly one cross-distro option it
+# supports, the Snap, published by Spotify's verified store account.
+#
+# Deliberately not the Flatpak this used to use: Flathub states that listing
+# is unverified and "not verified by, affiliated with, or supported by
+# Spotify". Worth knowing either way that Spotify says the Linux client "is
+# currently not a platform that we actively support".
+snap_install_if_missing spotify spotify
 
-log_info "Signal (no official rpm, using Flatpak - Signal-cooperative on Flathub, requests --device=all)"
-flatpak_install_if_missing org.signal.Signal signal-desktop
+log_info "Signal (no rpm, no dnf repo, no official Flatpak - using Signal's signed AppImage)"
+# Signal is the one genuinely unsolved app on Fedora. It publishes no rpm, no
+# dnf repo, and no official Flatpak, and has declined to for years (their
+# stated reason is that they sign .debs with aptly, which has no rpm
+# equivalent in their pipeline). The Flathub listing this script used to use
+# is unverified and states outright that it "is not necessarily endorsed or
+# officially maintained by the upstream developers".
+#
+# What Signal does publish for everyone else is an AppImage with a detached
+# GPG signature, which is the only vendor-supported, vendor-signed route onto
+# Fedora. So: fetch it, verify the signature against Signal's published
+# signing key before trusting the binary, and only then put it in place.
+#
+# The AppImage self-updates once running, so this is install-only, no update
+# step is needed in Fedora_Update.sh beyond reporting the version.
+SIGNAL_DIR="/opt/Signal"
+SIGNAL_BIN="$SIGNAL_DIR/signal-desktop.AppImage"
+SIGNAL_KEY_FPR="4B16B7232DFAA439AD791002EF9F501F13EED94C"
+if [[ ! -x "$SIGNAL_BIN" ]]; then
+    ensure_opt_dir
+    sudo install -d -m 0755 "$SIGNAL_DIR"
+    signal_tmp="$(mktemp -d)"
+    log_info "Downloading Signal AppImage + detached signature"
+    curl "${CURL_OPTS[@]}" -o "$signal_tmp/signal.AppImage" \
+        "https://updates.signal.org/desktop/signal-desktop.AppImage"
+    curl "${CURL_OPTS[@]}" -o "$signal_tmp/signal.AppImage.gpg" \
+        "https://updates.signal.org/desktop/signal-desktop.AppImage.gpg"
+    curl "${CURL_OPTS[@]}" -o "$signal_tmp/appimage.asc" \
+        "https://updates.signal.org/static/desktop/appimage.asc"
+
+    # Verify in a throwaway keyring rather than the invoking user's real one,
+    # so this never pollutes ~/.gnupg with a key the user didn't choose to
+    # trust, and so a pre-existing copy of the key can't make this pass.
+    log_info "Verifying Signal AppImage signature"
+    export GNUPGHOME="$signal_tmp/gnupg"
+    mkdir -m 0700 -p "$GNUPGHOME"
+    gpg --batch --quiet --import "$signal_tmp/appimage.asc"
+    if ! gpg --batch --status-fd 1 --verify \
+            "$signal_tmp/signal.AppImage.gpg" "$signal_tmp/signal.AppImage" 2>/dev/null \
+            | grep -q "VALIDSIG $SIGNAL_KEY_FPR"; then
+        unset GNUPGHOME
+        rm -rf "$signal_tmp"
+        log_error "Signal AppImage signature did not verify against $SIGNAL_KEY_FPR, refusing to install it"
+        exit 1
+    fi
+    unset GNUPGHOME
+
+    sudo install -m 0755 "$signal_tmp/signal.AppImage" "$SIGNAL_BIN"
+    rm -rf "$signal_tmp"
+
+    # Signal's AppImage ships no .desktop entry and their own instructions
+    # don't create one, so it never shows up in the GNOME overview or in the
+    # favorites pinned further down. Upstream bug, worked around here.
+    log_info "Writing Signal desktop entry"
+    sudo install -d -m 0755 /usr/local/share/applications
+    sudo tee /usr/local/share/applications/signal-desktop.desktop >/dev/null <<-DESKTOP
+	[Desktop Entry]
+	Name=Signal
+	Exec=$SIGNAL_BIN --no-sandbox %U
+	Terminal=false
+	Type=Application
+	Icon=signal-desktop
+	Categories=Network;InstantMessaging;Chat;
+	StartupWMClass=Signal
+	DESKTOP
+else
+    log_info "Signal AppImage already installed, skipping (it self-updates)"
+fi
 
 log_info "Claude Code"
-dnf_install_if_missing nodejs npm
-# Claude Code isn't distributed via dnf, it's an npm global install, so it
-# gets its own command_exists check rather than going through
-# dnf_install_if_missing like everything else in this section. Checking
-# explicitly (instead of just always running npm install -g, which would
-# also work but re-runs unnecessarily) keeps the "already done, skip it"
-# behavior consistent with every other step in this script, and the log
-# message tells you the update command since there's no dnf upgrade path
-# that would catch this one.
-if ! command_exists claude; then
-    sudo npm install -g @anthropic-ai/claude-code
-else
-    log_info "Claude Code already installed (run 'sudo npm update -g @anthropic-ai/claude-code' to update)"
+# Installed from Anthropic's own dnf repo. This previously ran
+# `sudo npm install -g`, which Anthropic's docs explicitly warn against: it
+# executes package lifecycle scripts as root, and a root-installed copy can
+# never self-update because Claude Code runs npm unprivileged when updating.
+# Gnome_Setup.sh had built a whole $HOME/.npm-global prefix to avoid exactly
+# that, and this script never got it, so the two targets disagreed on a
+# documented security position. A first-party signed repo removes the
+# disagreement rather than copying the workaround across.
+#
+# Verified the repo metadata is signed by
+# 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE, the key served at the URL below.
+#
+# A repo-installed Claude Code does not self-update, per Anthropic's docs, so
+# it updates with the rest of dnf. That's what Fedora_Update.sh is for.
+if [[ ! -f /etc/yum.repos.d/claude-code.repo ]]; then
+    log_info "Adding Claude Code dnf repo"
+    sudo rpm --import https://downloads.claude.ai/keys/claude-code.asc
+    sudo tee /etc/yum.repos.d/claude-code.repo >/dev/null <<-'REPO'
+	[claude-code]
+	name=Claude Code
+	baseurl=https://downloads.claude.ai/claude-code/rpm/stable
+	enabled=1
+	gpgcheck=1
+	gpgkey=https://downloads.claude.ai/keys/claude-code.asc
+	REPO
+    sudo dnf makecache -y
 fi
+dnf_install_if_missing claude-code
+
+log_info "Obsidian (no rpm published at all, using the vendor's own Snap)"
+# Obsidian publishes no rpm in any form, confirmed against their release
+# feed. The Snap comes from Obsidian's own store account (obsidianmd) and is
+# linked from obsidian.md/download. Deliberately not the Flatpak: that
+# listing has a verified app ID but is community-packaged, and Flathub states
+# it is "verified by the Obsidian team but isn't supported".
+snap_install_if_missing obsidian obsidian
 
 # ---------------------------------------------------------------------------
 # 5. Quality-of-life tools
@@ -660,14 +809,27 @@ configure_ghostty_defaults
 # com.mitchellh.ghostty.desktop, the reserved app id it never actually
 # published to Flathub, still baked into the package it does ship.
 log_info "Pinning key apps to GNOME favorites"
+# These IDs changed when the install routes moved. Discord now comes from
+# Discord's own rpm rather than Flatpak, so it registers discord.desktop
+# instead of com.discordapp.Discord.desktop. Slack, Spotify and Obsidian come
+# from snaps, and snapd's naming convention is <snap>_<app>.desktop. Signal's
+# entry is the one this script writes itself, since the AppImage ships none.
+#
+# NOTE: unlike the previous set, these specific IDs have not yet been
+# confirmed against real installed packages on a live Fedora box. The
+# snapd-convention and rpm ones are predictable, but "predictable" is exactly
+# what this repo has been bitten by before, so treat them as unverified until
+# a real run confirms them. A wrong ID here pins a dead launcher; it doesn't
+# break anything else.
 pin_gnome_favorites \
     brave-browser.desktop \
     com.mitchellh.ghostty.desktop \
-    com.discordapp.Discord.desktop \
-    com.slack.Slack.desktop \
-    com.spotify.Client.desktop \
+    discord.desktop \
+    slack_slack.desktop \
+    spotify_spotify.desktop \
     proton.vpn.app.gtk.desktop \
-    org.signal.Signal.desktop \
+    signal-desktop.desktop \
+    obsidian_obsidian.desktop \
     code.desktop
 
 # ---------------------------------------------------------------------------

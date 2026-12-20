@@ -73,6 +73,23 @@ TERMINAL_CUSTOMIZATION_REPO="https://github.com/cameronww7/Terminal-Customizatio
 TERMINAL_CUSTOMIZATION_DIR="/opt/Terminal-Customization"
 SUDOERS_DROPIN="/etc/sudoers.d/99-linux-system-setup"
 
+# --- network defaults ------------------------------------------------------
+# Every fetch in this script goes through these. Defined once as arrays and
+# expanded at each call site rather than repeated inline, so there's one place
+# to change the retry policy.
+#
+# Retries matter more than they look: this script is almost entirely network
+# operations against a dozen different vendors, and a single transient DNS or
+# TLS blip would otherwise abort the whole run under `set -e`.
+CURL_OPTS=(-fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 15 --max-time 600)
+WGET_OPTS=(--tries=3 --timeout=30 --retry-connrefused)
+
+# Without this, a git clone or pull against a repo that has been renamed,
+# deleted, or made private stops and waits forever on a `Username for
+# 'https://github.com':` prompt instead of failing. Exported because it has
+# to reach the git subprocesses, not just this shell.
+export GIT_TERMINAL_PROMPT=0
+
 # --- general helpers -------------------------------------------------------
 # Everything in this section is distro-agnostic and also appears in
 # Fedora_Setup.sh and Gnome_Setup.sh. See the note in the header about why
@@ -345,7 +362,8 @@ apt_add_keyring_bin() {
     local key_url="$1" keyring="$2"
     if [[ ! -f "$keyring" ]]; then
         log_info "Adding keyring: $keyring"
-        sudo curl -fsSLo "$keyring" "$key_url"
+        sudo install -d -m 0755 "$(dirname "$keyring")"
+        sudo curl "${CURL_OPTS[@]}" -o "$keyring" "$key_url"
     fi
 }
 
@@ -357,19 +375,59 @@ apt_add_keyring_asc() {
     local key_url="$1" keyring="$2"
     if [[ ! -f "$keyring" ]]; then
         log_info "Adding keyring: $keyring"
-        curl -fsSL "$key_url" | gpg --dearmor | sudo tee "$keyring" >/dev/null
+        # The destination directory is not guaranteed to exist on a minimal
+        # install (/etc/apt/keyrings in particular is absent on a fresh
+        # Debian), and tee won't create it.
+        sudo install -d -m 0755 "$(dirname "$keyring")"
+        curl "${CURL_OPTS[@]}" "$key_url" | gpg --dearmor | sudo tee "$keyring" >/dev/null
     fi
 }
 
-# Writes a one-line apt source file if it doesn't already contain the given
-# deb line, then refreshes apt so the new repo is usable right away.
-# $1 = sources.list.d file, $2 = deb line (normally including a
-# signed-by=<keyring path> pointing at whatever apt_add_keyring_* wrote).
-apt_add_source_list() {
-    local list_file="$1" deb_line="$2"
-    if [[ ! -f "$list_file" ]] || ! grep -qF "$deb_line" "$list_file"; then
-        log_info "Adding apt source: $list_file"
-        echo "$deb_line" | sudo tee "$list_file" >/dev/null
+# Both source helpers below write deb822 (.sources) files rather than the
+# older one-line `deb [signed-by=...] URL suite component` format in a .list
+# file. That's not a style preference: Brave, Microsoft and Signal have all
+# migrated their published instructions to deb822, and Brave's own installer
+# now deletes the legacy .list on upgrade. The two formats mean the same
+# thing to apt, but having both present for one vendor produces duplicate
+# -source warnings, which is why each call below passes the old .list path
+# to be cleaned up.
+#
+# Neither uses `add-apt-repository`: that tool doesn't handle custom
+# signed-by lines well and would pull in software-properties-common as a
+# dependency just for this.
+
+# Installs a vendor-published .sources file verbatim. $1 = .sources URL,
+# $2 = destination, $3 (optional) = superseded .list file to remove.
+# Preferred over hand-writing the same content: the suite, components,
+# architectures and Signed-By path all come from the vendor, so they can't
+# drift out of date here the way a transcribed deb line can.
+apt_add_sources_url() {
+    local sources_url="$1" dest="$2" old_list="${3:-}"
+    if [[ -n "$old_list" && -f "$old_list" ]]; then
+        log_info "Removing superseded apt source: $old_list"
+        sudo rm -f "$old_list"
+    fi
+    if [[ ! -f "$dest" ]]; then
+        log_info "Adding apt source from vendor (deb822): $dest"
+        sudo curl "${CURL_OPTS[@]}" -o "$dest" "$sources_url"
+        sudo apt-get update
+    fi
+}
+
+# Writes a deb822 .sources file from literal content, for vendors that
+# document the stanza but don't host the file itself (Microsoft, Spotify and
+# Anthropic all describe the repo in their docs without publishing a
+# fetchable .sources). $1 = destination, $2 = file content,
+# $3 (optional) = superseded .list file to remove.
+apt_write_sources() {
+    local dest="$1" content="$2" old_list="${3:-}"
+    if [[ -n "$old_list" && -f "$old_list" ]]; then
+        log_info "Removing superseded apt source: $old_list"
+        sudo rm -f "$old_list"
+    fi
+    if [[ ! -f "$dest" ]] || ! printf '%s\n' "$content" | diff -q - "$dest" >/dev/null 2>&1; then
+        log_info "Adding apt source (deb822): $dest"
+        printf '%s\n' "$content" | sudo tee "$dest" >/dev/null
         sudo apt-get update
     fi
 }
@@ -435,8 +493,9 @@ ensure_opt_dir
 # ---------------------------------------------------------------------------
 log_info "Brave browser"
 apt_add_keyring_bin "https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg" /usr/share/keyrings/brave-browser-archive-keyring.gpg
-apt_add_source_list /etc/apt/sources.list.d/brave-browser-release.list \
-    "deb [signed-by=/usr/share/keyrings/brave-browser-archive-keyring.gpg] https://brave-browser-apt-release.s3.brave.com/ stable main"
+apt_add_sources_url "https://brave-browser-apt-release.s3.brave.com/brave-browser.sources" \
+    /etc/apt/sources.list.d/brave-browser.sources \
+    /etc/apt/sources.list.d/brave-browser-release.list
 apt_install_if_missing brave-browser
 
 # ---------------------------------------------------------------------------
@@ -483,9 +542,15 @@ apt_install_if_missing fonts-powerline fonts-hack fonts-font-awesome fonts-power
 # 8. VSCode
 # ---------------------------------------------------------------------------
 log_info "Visual Studio Code"
-apt_add_keyring_asc "https://packages.microsoft.com/keys/microsoft.asc" /usr/share/keyrings/packages.microsoft.gpg
-apt_add_source_list /etc/apt/sources.list.d/vscode.list \
-    "deb [arch=amd64 signed-by=/usr/share/keyrings/packages.microsoft.gpg] https://packages.microsoft.com/repos/vscode stable main"
+apt_add_keyring_asc "https://packages.microsoft.com/keys/microsoft.asc" /usr/share/keyrings/microsoft.gpg
+apt_write_sources /etc/apt/sources.list.d/vscode.sources \
+"Types: deb
+URIs: https://packages.microsoft.com/repos/code
+Suites: stable
+Components: main
+Architectures: amd64 arm64
+Signed-By: /usr/share/keyrings/microsoft.gpg" \
+    /etc/apt/sources.list.d/vscode.list
 apt_install_if_missing code
 
 # ---------------------------------------------------------------------------

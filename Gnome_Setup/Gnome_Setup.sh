@@ -58,6 +58,23 @@ TERMINAL_CUSTOMIZATION_REPO="https://github.com/cameronww7/Terminal-Customizatio
 TERMINAL_CUSTOMIZATION_DIR="/opt/Terminal-Customization"
 SUDOERS_DROPIN="/etc/sudoers.d/99-linux-system-setup"
 
+# --- network defaults ------------------------------------------------------
+# Every fetch in this script goes through these. Defined once as arrays and
+# expanded at each call site rather than repeated inline, so there's one place
+# to change the retry policy.
+#
+# Retries matter more than they look: this script is almost entirely network
+# operations against a dozen different vendors, and a single transient DNS or
+# TLS blip would otherwise abort the whole run under `set -e`.
+CURL_OPTS=(-fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 15 --max-time 600)
+WGET_OPTS=(--tries=3 --timeout=30 --retry-connrefused)
+
+# Without this, a git clone or pull against a repo that has been renamed,
+# deleted, or made private stops and waits forever on a `Username for
+# 'https://github.com':` prompt instead of failing. Exported because it has
+# to reach the git subprocesses, not just this shell.
+export GIT_TERMINAL_PROMPT=0
+
 # --- general helpers -------------------------------------------------------
 # Everything in this section is distro-agnostic and also appears in
 # Fedora_Setup.sh and Kali_Setup.sh. See the note in the header about why
@@ -374,14 +391,18 @@ apt_install_if_missing() {
 # security footgun, every key it held was trusted for every repo on the
 # system, so one compromised or malicious repo's key could vouch for
 # packages from any other repo too. The modern approach (used by every
-# apt_add_keyring_*/apt_add_source_list pair below) puts each vendor's key
+# apt_add_keyring_*/apt_*_sources pair below) puts each vendor's key
 # in its own file and references it explicitly via signed-by= in that one
 # repo's source line, so a key only ever vouches for the repo it belongs to.
 apt_add_keyring_asc() {
     local key_url="$1" keyring="$2"
     if [[ ! -f "$keyring" ]]; then
         log_info "Adding keyring: $keyring"
-        curl -fsSL "$key_url" | gpg --dearmor | sudo tee "$keyring" >/dev/null
+        # The destination directory is not guaranteed to exist on a minimal
+        # install (/etc/apt/keyrings in particular is absent on a fresh
+        # Debian), and tee won't create it.
+        sudo install -d -m 0755 "$(dirname "$keyring")"
+        curl "${CURL_OPTS[@]}" "$key_url" | gpg --dearmor | sudo tee "$keyring" >/dev/null
     fi
 }
 
@@ -393,23 +414,56 @@ apt_add_keyring_bin() {
     local key_url="$1" keyring="$2"
     if [[ ! -f "$keyring" ]]; then
         log_info "Adding keyring: $keyring"
-        sudo curl -fsSLo "$keyring" "$key_url"
+        sudo install -d -m 0755 "$(dirname "$keyring")"
+        sudo curl "${CURL_OPTS[@]}" -o "$keyring" "$key_url"
     fi
 }
 
-# Writes a one-line apt source file if it doesn't already contain the given
-# deb line, then refreshes apt so the new repo is usable right away. $1 =
-# sources.list.d file, $2 = deb line (normally including a
-# signed-by=<keyring path> pointing at whatever apt_add_keyring_* wrote).
-# Written by hand instead of using `add-apt-repository`: that tool doesn't
-# handle custom signed-by lines well and would pull in
-# software-properties-common as a dependency just for this, a plain file
-# write does the same job with nothing extra needed.
-apt_add_source_list() {
-    local list_file="$1" deb_line="$2"
-    if [[ ! -f "$list_file" ]] || ! grep -qF "$deb_line" "$list_file"; then
-        log_info "Adding apt source: $list_file"
-        echo "$deb_line" | sudo tee "$list_file" >/dev/null
+# Both source helpers below write deb822 (.sources) files rather than the
+# older one-line `deb [signed-by=...] URL suite component` format in a .list
+# file. That's not a style preference: Brave, Microsoft and Signal have all
+# migrated their published instructions to deb822, and Brave's own installer
+# now deletes the legacy .list on upgrade. The two formats mean the same
+# thing to apt, but having both present for one vendor produces duplicate
+# -source warnings, which is why each call below passes the old .list path
+# to be cleaned up.
+#
+# Neither uses `add-apt-repository`: that tool doesn't handle custom
+# signed-by lines well and would pull in software-properties-common as a
+# dependency just for this.
+
+# Installs a vendor-published .sources file verbatim. $1 = .sources URL,
+# $2 = destination, $3 (optional) = superseded .list file to remove.
+# Preferred over hand-writing the same content: the suite, components,
+# architectures and Signed-By path all come from the vendor, so they can't
+# drift out of date here the way a transcribed deb line can.
+apt_add_sources_url() {
+    local sources_url="$1" dest="$2" old_list="${3:-}"
+    if [[ -n "$old_list" && -f "$old_list" ]]; then
+        log_info "Removing superseded apt source: $old_list"
+        sudo rm -f "$old_list"
+    fi
+    if [[ ! -f "$dest" ]]; then
+        log_info "Adding apt source from vendor (deb822): $dest"
+        sudo curl "${CURL_OPTS[@]}" -o "$dest" "$sources_url"
+        sudo apt-get update
+    fi
+}
+
+# Writes a deb822 .sources file from literal content, for vendors that
+# document the stanza but don't host the file itself (Microsoft, Spotify and
+# Anthropic all describe the repo in their docs without publishing a
+# fetchable .sources). $1 = destination, $2 = file content,
+# $3 (optional) = superseded .list file to remove.
+apt_write_sources() {
+    local dest="$1" content="$2" old_list="${3:-}"
+    if [[ -n "$old_list" && -f "$old_list" ]]; then
+        log_info "Removing superseded apt source: $old_list"
+        sudo rm -f "$old_list"
+    fi
+    if [[ ! -f "$dest" ]] || ! printf '%s\n' "$content" | diff -q - "$dest" >/dev/null 2>&1; then
+        log_info "Adding apt source (deb822): $dest"
+        printf '%s\n' "$content" | sudo tee "$dest" >/dev/null
         sudo apt-get update
     fi
 }
@@ -459,15 +513,24 @@ sudo apt-get autoremove -y
 # of pip packages need to build native extensions against (libpcap-dev in
 # particular is a common one for anything touching packet capture).
 log_info "Base dev tools"
-apt_install_if_missing curl git perl python3 python3-pip build-essential manpages-dev libpcap-dev
+# nodejs/npm used to be installed further down as a dependency of Claude
+# Code, which now comes from Anthropic's apt repo and needs neither. They're
+# listed here instead so they're still present, but as a deliberate dev-tool
+# choice rather than a leftover of an install method that's gone.
+apt_install_if_missing curl git perl python3 python3-pip build-essential manpages-dev libpcap-dev nodejs npm
 
 # ---------------------------------------------------------------------------
 # 3. Browsers
 # ---------------------------------------------------------------------------
 log_info "Brave browser"
+# Brave runs a real apt repo and publishes both the keyring and the .sources
+# file itself (brave.com/linux), so both are taken straight from the vendor
+# rather than transcribed. Confirmed the repo's InRelease is signed by the
+# key this keyring contains, not just that the key URL resolves.
 apt_add_keyring_bin "https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg" /usr/share/keyrings/brave-browser-archive-keyring.gpg
-apt_add_source_list /etc/apt/sources.list.d/brave-browser-release.list \
-    "deb [signed-by=/usr/share/keyrings/brave-browser-archive-keyring.gpg] https://brave-browser-apt-release.s3.brave.com/ stable main"
+apt_add_sources_url "https://brave-browser-apt-release.s3.brave.com/brave-browser.sources" \
+    /etc/apt/sources.list.d/brave-browser.sources \
+    /etc/apt/sources.list.d/brave-browser-release.list
 apt_install_if_missing brave-browser
 
 # ---------------------------------------------------------------------------
@@ -485,16 +548,43 @@ apt_install_if_missing brave-browser
 log_info "Discord (official .deb, no vendor checksum or signature published anywhere for it, TLS transport is the ceiling of verification available here, confirmed directly, not assumed)"
 apt_install_deb_url_if_missing discord "https://discord.com/api/download?platform=linux&format=deb"
 
-log_info "Slack"
-apt_add_keyring_asc "https://packagecloud.io/slacktechnologies/slack/gpgkey" /usr/share/keyrings/slack-archive-keyring.gpg
-apt_add_source_list /etc/apt/sources.list.d/slack.list \
-    "deb [signed-by=/usr/share/keyrings/slack-archive-keyring.gpg] https://packagecloud.io/slacktechnologies/slack/debian/ jessie main"
-apt_install_if_missing slack-desktop
+log_info "Slack (vendor-documented route is the verified Snap, see comment)"
+# This used to install from packagecloud.io/slacktechnologies/slack. That
+# repo is genuinely owned by Slack and still actively pushed, but it is not
+# linked or documented from slack.com anywhere, its packagecloud setup docs
+# are stale (they still reference `apt-key` and Ubuntu trusty), and its own
+# GPG page contradictorily claims the repo has no signing keys.
+#
+# What Slack actually documents at slack.com/downloads/linux is a bare .deb
+# or the Snap. The Snap wins here: published by Slack's own verified store
+# account, linked directly from that download page, and it auto-updates,
+# whereas the .deb self-updates via a bundled cron job that Slack warns
+# breaks on Debian 12 / Ubuntu 24.04+ for versions below 4.35.121.
+#
+# Note Slack for Linux is still officially beta and Slack states it supports
+# "Ubuntu and RHEL" only.
+snap_install_if_missing slack slack
 
 log_info "Visual Studio Code"
-apt_add_keyring_asc "https://packages.microsoft.com/keys/microsoft.asc" /usr/share/keyrings/packages.microsoft.gpg
-apt_add_source_list /etc/apt/sources.list.d/vscode.list \
-    "deb [arch=amd64 signed-by=/usr/share/keyrings/packages.microsoft.gpg] https://packages.microsoft.com/repos/vscode stable main"
+# Keyring path and key choice both come from Microsoft's own docs: the key is
+# microsoft.asc at /usr/share/keyrings/microsoft.gpg. Deliberately NOT the
+# newer microsoft-2025.asc, which applies only to repos created after April
+# 2025, the VS Code repo is older and still signed by the original key.
+# Verified: this repo's InRelease is signed by EB3E94ADBE1229CF, which is the
+# key microsoft.asc contains.
+#
+# Written rather than fetched because Microsoft documents the stanza but does
+# not publish a fetchable vscode.sources (confirmed: that URL does not serve,
+# while sibling paths on the same host do).
+apt_add_keyring_asc "https://packages.microsoft.com/keys/microsoft.asc" /usr/share/keyrings/microsoft.gpg
+apt_write_sources /etc/apt/sources.list.d/vscode.sources \
+"Types: deb
+URIs: https://packages.microsoft.com/repos/code
+Suites: stable
+Components: main
+Architectures: amd64 arm64
+Signed-By: /usr/share/keyrings/microsoft.gpg" \
+    /etc/apt/sources.list.d/vscode.list
 apt_install_if_missing code
 
 log_info "ProtonVPN"
@@ -502,74 +592,106 @@ log_info "ProtonVPN"
 # downloaded .deb only bootstraps ProtonVPN's own apt repo, it isn't the app
 # itself, so "already done" has to mean "the repo file exists" instead of
 # "the dpkg package is installed". The actual app installs on the next line.
-PROTONVPN_KEYRING="/usr/share/keyrings/protonvpn-stable-archive-keyring.gpg"
+# Proton publishes a SHA256 for this bootstrap package, and explicitly tells
+# you NOT to GPG-verify the .deb itself: it signs the release package and the
+# repository with two different keys, so a signature check on the .deb fails
+# by design. The checksum is therefore the vendor-sanctioned integrity check.
+#
+# Critically it runs BEFORE the package is installed. The previous version of
+# this block installed first and compared keyring fingerprints afterwards,
+# which meant the postinst had already run as root by the time anything was
+# checked, and because the whole block is guarded on the repo file existing,
+# a failed check left the untrusted repo in place and every later run skipped
+# verification entirely. Verifying first and refusing to install on mismatch
+# removes both problems.
+PROTONVPN_DEB_VERSION="1.0.10"
+PROTONVPN_DEB_SHA256="c8a9fffb4ebdd63db08ce7f11c9b0ac394064ae6a210feb9ab63a0f7d8d060a7"
 if [[ ! -f /etc/apt/sources.list.d/protonvpn-stable.list ]]; then
     proton_deb="$(mktemp --suffix=.deb)"
-    curl -fsSLo "$proton_deb" "https://repo.protonvpn.com/debian/dists/stable/main/binary-all/protonvpn-stable-release_1.0.8_all.deb"
-    sudo apt-get install -y "$proton_deb"
-    sudo apt-get update
-    rm -f "$proton_deb"
-
-    # The bootstrap package silently drops its own keyring via its postinst
-    # script rather than this script importing a key it chose itself, so
-    # verify what actually landed matches ProtonVPN's own published key
-    # instead of trusting that postinst blindly. Fetched fresh here, not
-    # hardcoded, so this keeps working automatically if ProtonVPN ever
-    # rotates the key.
-    expected_fpr="$(curl -fsSL https://repo.protonvpn.com/debian/public_key.asc | gpg --with-colons --with-fingerprint --show-keys 2>/dev/null | awk -F: '/^fpr:/ {print $10; exit}')"
-    actual_fpr="$(gpg --with-colons --with-fingerprint --show-keys "$PROTONVPN_KEYRING" 2>/dev/null | awk -F: '/^fpr:/ {print $10; exit}')"
-    if [[ -z "$expected_fpr" || "$expected_fpr" != "$actual_fpr" ]]; then
-        log_error "ProtonVPN keyring ($PROTONVPN_KEYRING) does not match ProtonVPN's published key, aborting rather than trusting an unverified repo"
+    curl "${CURL_OPTS[@]}" -o "$proton_deb" \
+        "https://repo.protonvpn.com/debian/dists/stable/main/binary-all/protonvpn-stable-release_${PROTONVPN_DEB_VERSION}_all.deb"
+    proton_actual="$(sha256sum "$proton_deb" | awk '{print $1}')"
+    if [[ "$proton_actual" != "$PROTONVPN_DEB_SHA256" ]]; then
+        rm -f "$proton_deb"
+        log_error "ProtonVPN bootstrap .deb sha256 mismatch (expected $PROTONVPN_DEB_SHA256, got $proton_actual), refusing to install it"
         exit 1
     fi
+    sudo apt-get install -y "$proton_deb"
+    rm -f "$proton_deb"
+    sudo apt-get update
 fi
 apt_install_if_missing proton-vpn-gnome-desktop
 
 log_info "Spotify"
-apt_add_keyring_asc "https://download.spotify.com/debian/pubkey_5E3C45D7B312C643.gpg" /usr/share/keyrings/spotify.gpg
-apt_add_source_list /etc/apt/sources.list.d/spotify.list \
-    "deb [signed-by=/usr/share/keyrings/spotify.gpg] https://repository.spotify.com stable non-free"
+# The key here was wrong and this step was failing: the script used to fetch
+# pubkey_5E3C45D7B312C643, but Spotify's repo is signed by 5384CE82BA52C83A.
+# The old key is still downloadable, so this didn't fail at fetch time, it
+# failed later at `apt-get update` with an unverifiable repo. Confirmed by
+# fetching the repo's InRelease and reading which key actually signed it.
+#
+# Spotify's own docs put the key in /etc/apt/trusted.gpg.d/, which would
+# trust it for every repo on the system. Kept in its own keyring with
+# signed-by instead, so it can only ever vouch for Spotify's repo.
+#
+# Worth knowing: Spotify says the Linux client "is currently not a platform
+# that we actively support" and targets the latest Ubuntu LTS.
+apt_add_keyring_asc "https://download.spotify.com/debian/pubkey_5384CE82BA52C83A.asc" /usr/share/keyrings/spotify.gpg
+apt_write_sources /etc/apt/sources.list.d/spotify.sources \
+"Types: deb
+URIs: https://repository.spotify.com
+Suites: stable
+Components: non-free
+Signed-By: /usr/share/keyrings/spotify.gpg" \
+    /etc/apt/sources.list.d/spotify.list
 apt_install_if_missing spotify-client
 
 log_info "Signal"
+# Signal publishes its .sources file directly, so it's fetched rather than
+# transcribed. The `xenial` suite in it is a historical label Signal never
+# renamed, not a version constraint, and amd64 is the only architecture they
+# build for. Note the destination filename differs from the old
+# signal-xenial.list, hence the cleanup argument.
 apt_add_keyring_asc "https://updates.signal.org/desktop/apt/keys.asc" /usr/share/keyrings/signal-desktop-keyring.gpg
-apt_add_source_list /etc/apt/sources.list.d/signal-xenial.list \
-    "deb [arch=amd64 signed-by=/usr/share/keyrings/signal-desktop-keyring.gpg] https://updates.signal.org/desktop/apt xenial main"
+apt_add_sources_url "https://updates.signal.org/static/desktop/apt/signal-desktop.sources" \
+    /etc/apt/sources.list.d/signal-desktop.sources \
+    /etc/apt/sources.list.d/signal-xenial.list
 apt_install_if_missing signal-desktop
 
 log_info "Claude Code"
-apt_install_if_missing nodejs npm
-# Claude Code isn't distributed via apt, it's an npm global install, so it
-# gets its own command_exists check rather than going through
-# apt_install_if_missing like everything else in this section. Checking
-# explicitly (instead of just always running npm install -g, which would
-# also work but re-runs unnecessarily) keeps the "already done, skip it"
-# behavior consistent with every other step in this script, and the log
-# message tells you the update command since there's no apt upgrade path
-# that would catch this one.
+# Installed from Anthropic's own apt repo. This used to be an npm global
+# install, which needed ~40 lines of scaffolding: a $HOME/.npm-global prefix,
+# an /etc/profile.d PATH drop-in, and an `npm config set prefix` that
+# overwrote whatever global prefix the user already had. All of that existed
+# only to avoid `sudo npm install -g`, which Anthropic's docs explicitly warn
+# against because it runs package lifecycle scripts as root. A first-party
+# signed repo makes the whole problem go away.
 #
-# Deliberately not run under sudo: a plain `sudo npm install -g` would run
-# any postinstall/lifecycle script in this package, or anything in its
-# dependency tree, as root, more privilege than an npm install actually
-# needs. Pointing npm's global prefix at a directory this user owns means
-# `npm install -g` never needs root, for this package or any future one.
-# The PATH addition goes through an /etc/profile.d drop-in, the same
-# mechanism ensure_snapd already uses for snap binaries, rather than editing
-# ~/.bashrc/~/.zshrc directly, since shell customization is
-# Terminal-Customization's job, not this script's.
-NPM_GLOBAL_DIR="$HOME/.npm-global"
-mkdir -p "$NPM_GLOBAL_DIR"
-npm config set prefix "$NPM_GLOBAL_DIR"
-if [[ ! -f /etc/profile.d/npm-global-path.sh ]]; then
-    log_info "Adding npm global bin to PATH (system-wide, /etc/profile.d)"
-    echo 'export PATH="$HOME/.npm-global/bin:$PATH"' | sudo tee /etc/profile.d/npm-global-path.sh >/dev/null
-fi
-export PATH="$NPM_GLOBAL_DIR/bin:$PATH"
-if ! command_exists claude; then
-    npm install -g @anthropic-ai/claude-code
-else
-    log_info "Claude Code already installed (run 'npm update -g @anthropic-ai/claude-code' to update)"
-fi
+# Verified the repo's InRelease is signed by 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE,
+# the key served at the URL below.
+#
+# Two consequences worth knowing. nodejs/npm are no longer required by
+# anything in this script, so they moved up into the base dev tools section
+# as an explicit choice. And a repo-installed Claude Code does not
+# self-update the way the native installer does, by Anthropic's own
+# documentation, so it updates with the rest of apt, which is exactly what
+# Gnome_Update.sh is for.
+apt_add_keyring_bin "https://downloads.claude.ai/keys/claude-code.asc" /etc/apt/keyrings/claude-code.asc
+apt_write_sources /etc/apt/sources.list.d/claude-code.sources \
+"Types: deb
+URIs: https://downloads.claude.ai/claude-code/apt/stable
+Suites: stable
+Components: main
+Signed-By: /etc/apt/keyrings/claude-code.asc"
+apt_install_if_missing claude-code
+
+log_info "Obsidian (no vendor apt repo, using the vendor's own Snap)"
+# Obsidian ships a bare .deb with no repo behind it, so a .deb install would
+# never see an update. The Snap is published by Obsidian's own store account
+# (obsidianmd) and is linked from obsidian.md/download. Deliberately not the
+# Flatpak: that listing has a verified app ID but is community-packaged, and
+# Obsidian's own page labels it "Community maintained" while Flathub states
+# it is "verified by the Obsidian team but isn't supported".
+snap_install_if_missing obsidian obsidian
 
 # ---------------------------------------------------------------------------
 # 5. Quality-of-life tools
@@ -608,14 +730,23 @@ configure_ghostty_defaults
 # ghostty_ghostty.desktop, snapd's own naming convention
 # (<snap-name>_<app-name>.desktop), not a plain ghostty.desktop.
 log_info "Pinning key apps to GNOME favorites"
+# Slack and Obsidian now come from snaps rather than apt, and snapd's naming
+# convention is <snap>_<app>.desktop, so Slack's ID changed from
+# slack.desktop and Obsidian's is new. Everything else still comes from apt
+# and keeps the ID previously confirmed against the real package.
+#
+# NOTE: the two snap-derived IDs below follow snapd's documented convention
+# but have not been confirmed against a live install yet, unlike the apt ones.
+# A wrong ID pins a dead launcher and nothing worse.
 pin_gnome_favorites \
     brave-browser.desktop \
     ghostty_ghostty.desktop \
     discord.desktop \
-    slack.desktop \
+    slack_slack.desktop \
     spotify.desktop \
     proton.vpn.app.gtk.desktop \
     signal-desktop.desktop \
+    obsidian_obsidian.desktop \
     code.desktop
 
 # ---------------------------------------------------------------------------
