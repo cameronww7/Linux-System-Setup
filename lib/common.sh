@@ -290,23 +290,47 @@ subprocess.run(["gsettings", "set", "org.gnome.shell", "favorite-apps", new_raw]
 PYEOF
 }
 
-# Sets Ghostty's color theme to GitHub Dark. Ghostty ships this bundled as
-# one of its own built-in themes (confirmed via `ghostty +list-themes`, it's
-# listed under Ghostty's own "resources", not something fetched from a
-# third party), so this is a one-line config write, no external theme file
-# to download, host, or verify. Only writes the line if the config doesn't
-# already set a theme, so it never clobbers a theme picked by hand after the
-# fact, this only sets the initial default, it isn't meant to keep
-# overriding your choice on every re-run.
-configure_ghostty_theme() {
+# Sets Ghostty's starting defaults: the GitHub Dark color theme and a
+# 140x40 (columns x rows) startup window size. The theme ships bundled as
+# one of Ghostty's own built-in themes (confirmed via `ghostty +list-themes`,
+# it's listed under Ghostty's own "resources", not something fetched from a
+# third party), so this is all plain config writes, no external theme file
+# to download, host, or verify.
+#
+# Each key is handled independently: a key already present in the config is
+# left exactly as it is, and only the missing ones get appended. That way it
+# sets the initial defaults without ever clobbering a value picked by hand
+# after the fact, and a config that already sets, say, a theme but no window
+# size still picks up the window size on a re-run.
+configure_ghostty_defaults() {
     local config_dir="$HOME/.config/ghostty" config_file="$HOME/.config/ghostty/config"
     mkdir -p "$config_dir"
-    if [[ -f "$config_file" ]] && grep -q '^theme[[:space:]]*=' "$config_file"; then
-        log_info "Ghostty theme already set, leaving it alone"
-        return
-    fi
-    log_info "Setting Ghostty theme: GitHub Dark"
-    printf 'theme = GitHub Dark\n' >>"$config_file"
+    [[ -f "$config_file" ]] || touch "$config_file"
+
+    local key value
+    # Parallel arrays rather than an associative array: the write order below
+    # should be stable and match the order these are declared in, which bash
+    # associative arrays don't guarantee.
+    local keys=(theme window-width window-height)
+    local values=("GitHub Dark" 140 40)
+
+    local i
+    for i in "${!keys[@]}"; do
+        key="${keys[$i]}"
+        value="${values[$i]}"
+        if grep -q "^${key}[[:space:]]*=" "$config_file"; then
+            log_info "Ghostty ${key} already set, leaving it alone"
+            continue
+        fi
+        # A hand-edited config whose last line has no trailing newline would
+        # otherwise get this appended onto the end of that line, silently
+        # corrupting both it and this one.
+        if [[ -s "$config_file" && -n "$(tail -c 1 "$config_file")" ]]; then
+            printf '\n' >>"$config_file"
+        fi
+        log_info "Setting Ghostty ${key}: ${value}"
+        printf '%s = %s\n' "$key" "$value" >>"$config_file"
+    done
 }
 
 # Offers to reboot once everything else is done. Genuinely worth asking for,

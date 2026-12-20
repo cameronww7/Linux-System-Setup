@@ -41,7 +41,7 @@ For a Debian or Ubuntu-family machine running GNOME. Installs dev tools, Brave, 
 - **Signal**, for private messaging.
 - **Claude Code**, for AI-assisted coding right from the terminal.
 
-**Quality-of-life tools.** gedit for quick edits, tree and htop and glances for a better look at your files and system load, most as a friendlier pager than less, LibreOffice for anything that needs a full office suite, and two terminal emulators, terminator from apt and Ghostty from Snap. Ghostty doesn't publish an apt package, and despite reserving a Flathub app id, was never actually published there either, so Snap is the fallback here, it's the one Linux install option Ghostty's own project says is actually built by their own CI rather than a third party. Ghostty's theme gets set to GitHub Dark, one of the themes it already ships bundled, no separate download involved.
+**Quality-of-life tools.** gedit for quick edits, tree and htop and glances for a better look at your files and system load, most as a friendlier pager than less, LibreOffice for anything that needs a full office suite, and two terminal emulators, terminator from apt and Ghostty from Snap. Ghostty doesn't publish an apt package, and despite reserving a Flathub app id, was never actually published there either, so Snap is the fallback here, it's the one Linux install option Ghostty's own project says is actually built by their own CI rather than a third party. Ghostty gets a starting config too: GitHub Dark (one of the themes it already ships bundled, no separate download involved) and a 140x40 startup window.
 
 **Terminal-Customization.** Cloned to `/opt/Terminal-Customization` so it's ready to go, but nothing from it gets configured or run automatically. See the root README for how that's wired up.
 
@@ -72,6 +72,6 @@ For a Debian or Ubuntu-family machine running GNOME. Installs dev tools, Brave, 
 > Favorites pinning (`pin_gnome_favorites` in `lib/common.sh`) only does anything if `gsettings` can actually reach a GNOME Shell session, it warns and skips rather than failing the script if you're running this over SSH or from a bare TTY before your first graphical login. Run the script again from an actual desktop session afterward if that happens and you still want the pins.
 
 > **Note**
-> Ghostty's theme only gets set the first time, `configure_ghostty_theme` in `lib/common.sh` checks for an existing `theme =` line in `~/.config/ghostty/config` first and leaves it alone if you've since picked something else by hand.
+> Ghostty's defaults only get set the first time, `configure_ghostty_defaults` in `lib/common.sh` checks `~/.config/ghostty/config` for each key it writes (`theme`, `window-width`, `window-height`) and leaves any you've since set by hand alone, filling in only the ones that are missing.
 
 Atom, the VirtualBox guest additions, and a hardcoded Go 1.16 install used to be part of this script. They're gone now: Atom is discontinued, VirtualBox wasn't actually in use, and Go is better installed straight from apt if you ever need it.
