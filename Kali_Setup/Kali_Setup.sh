@@ -90,6 +90,127 @@ WGET_OPTS=(--tries=3 --timeout=30 --retry-connrefused)
 # to reach the git subprocesses, not just this shell.
 export GIT_TERMINAL_PROMPT=0
 
+# --- failure reporting, cleanup, preflight ---------------------------------
+# These sections run strictly in order, and until now a failure partway
+# through was close to silent: the script stopped with bash's raw error and
+# no indication of which section died or that everything after it had been
+# skipped. The ERR trap below turns that into a named, numbered report.
+CURRENT_SECTION=""
+_TMPFILES=()
+_TMPDIRS=()
+SUDO_KEEPALIVE_PID=""
+
+# Registers a temp file or directory for removal on exit, however the script
+# exits. Previously every mktemp here was cleaned up only on the success
+# path, so a failed download or install left a .deb of up to ~100MB in /tmp.
+#
+# These are called separately after mktemp rather than wrapped in a
+# mktemp-and-register helper on purpose: such a helper only works when its
+# output is captured with $( ), which runs it in a subshell, so the array
+# append would happen in the subshell and be lost. Registering explicitly in
+# the caller is slightly more typing and actually works. Directories are
+# tracked apart from files because they need rm -rf, not rm -f.
+register_tmpfile() { _TMPFILES+=("$1"); }
+register_tmpdir()  { _TMPDIRS+=("$1"); }
+
+_cleanup() {
+    local f
+    for f in ${_TMPFILES[@]+"${_TMPFILES[@]}"}; do
+        [[ -n "$f" ]] && rm -f "$f"
+    done
+    for f in ${_TMPDIRS[@]+"${_TMPDIRS[@]}"}; do
+        [[ -n "$f" && "$f" == /tmp/* ]] && rm -rf "$f"
+    done
+    if [[ -n "$SUDO_KEEPALIVE_PID" ]]; then
+        kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    fi
+    return 0
+}
+
+_on_error() {
+    local code=$? line="$1" cmd="$2"
+    log_error "FAILED in section ${CURRENT_SECTION:-preflight} at line $line (exit $code)"
+    log_error "Command: $cmd"
+    log_error "Sections after this one did NOT run. This script is safe to re-run once the cause is fixed, it skips whatever already succeeded."
+}
+
+enable_failure_trap() {
+    trap '_on_error "$LINENO" "$BASH_COMMAND"' ERR
+    trap '_cleanup' EXIT
+}
+
+# Records which section is executing, for the ERR trap above. Deliberately
+# silent: each section already logs its own banner, and this only exists so a
+# failure can name where it happened.
+section() {
+    CURRENT_SECTION="$1 ($2)"
+}
+
+# Refuses to run on the wrong distro. Worth doing before anything mutates,
+# not because of the cosmetic "command not found" at the first package
+# install, but because of what runs before that: on the wrong target a
+# misinvoked run could otherwise reach the /opt ownership change and the
+# sudoers drop-in write before it failed. Matches ID or ID_LIKE from
+# /etc/os-release. SKIP_DISTRO_CHECK=1 overrides it for deliberate
+# off-label runs.
+require_distro() {
+    local want id id_like
+    if [[ "${SKIP_DISTRO_CHECK:-}" == "1" ]]; then
+        log_warn "SKIP_DISTRO_CHECK=1 set, not verifying this is $*"
+        return
+    fi
+    if [[ ! -r /etc/os-release ]]; then
+        log_error "/etc/os-release is unreadable, cannot confirm this machine is $*. Set SKIP_DISTRO_CHECK=1 to run anyway."
+        exit 1
+    fi
+    id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}")"
+    id_like="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID_LIKE:-}")"
+    for want in "$@"; do
+        if [[ "$id" == "$want" || " $id_like " == *" $want "* ]]; then
+            log_info "Target confirmed: $id"
+            return
+        fi
+    done
+    log_error "This script targets $*, but this machine reports ID=${id:-unknown} ID_LIKE=${id_like:-none}."
+    log_error "Refusing to run rather than making changes and failing halfway. Set SKIP_DISTRO_CHECK=1 to override."
+    exit 1
+}
+
+# Fails immediately if a command every later step depends on is absent,
+# rather than at the first step that happens to need it.
+require_commands() {
+    local cmd missing=()
+    for cmd in "$@"; do
+        command_exists "$cmd" || missing+=("$cmd")
+    done
+    if ((${#missing[@]})); then
+        log_error "Required command(s) not found: ${missing[*]}"
+        exit 1
+    fi
+}
+
+# Authenticates sudo once up front and keeps the timestamp warm for the rest
+# of the run. Without this, a long unprivileged stretch (big clones, builds,
+# downloads) can outlast sudo's default 15-minute timestamp, and the run then
+# stops at a bare "[sudo] password for ..." prompt with no context, possibly
+# long after you walked away. Also fails fast for a user who cannot sudo at
+# all, which nothing previously checked.
+sudo_begin() {
+    log_info "Authenticating sudo up front so the rest of the run doesn't stop to ask"
+    if ! sudo -v; then
+        log_error "sudo authentication failed. This script needs sudo for package installs and writes under /etc."
+        exit 1
+    fi
+    # Refreshes the timestamp every 50s, and exits on its own if the parent
+    # script is gone, so it can't outlive the run even if the trap is missed.
+    ( while true; do
+          sleep 50
+          kill -0 "$$" 2>/dev/null || exit 0
+          sudo -n true 2>/dev/null || exit 0
+      done ) &
+    SUDO_KEEPALIVE_PID=$!
+}
+
 # --- general helpers -------------------------------------------------------
 # Everything in this section is distro-agnostic and also appears in
 # Fedora_Setup.sh and Gnome_Setup.sh. See the note in the header about why
@@ -121,9 +242,17 @@ command_exists() {
 # That's the difference between this and a blunt `chmod 777`, which would
 # also let any user on the box write here, not just the group we intend.
 ensure_opt_dir() {
-    if [[ ! -d /opt ]] || [[ "$(stat -c '%a' /opt)" != "2775" ]]; then
-        log_info "Preparing /opt (group-writable, setgid)"
-        sudo install -d -m 2775 -o "$USER" -g "$(id -gn)" /opt
+    # Checks owner as well as mode. The old guard looked only at the mode, so
+    # an /opt already at 2775 but owned by someone else silently passed, while
+    # a correct-owner-but-wrong-mode /opt got re-chowned on every run.
+    # $USER isn't guaranteed to be exported (su, cron, some containers), and
+    # under `set -u` an unset $USER would abort here, hence the fallback.
+    local want_user="${USER:-$(id -un)}"
+    if [[ ! -d /opt ]] \
+        || [[ "$(stat -c '%a' /opt 2>/dev/null)" != "2775" ]] \
+        || [[ "$(stat -c '%U' /opt 2>/dev/null)" != "$want_user" ]]; then
+        log_info "Preparing /opt (group-writable, setgid, owned by $want_user)"
+        sudo install -d -m 2775 -o "$want_user" -g "$(id -gn)" /opt
     fi
 }
 
@@ -268,7 +397,7 @@ snap_install_if_missing() {
 # after the fact, and a config that already sets, say, a theme but no window
 # size still picks up the window size on a re-run.
 configure_ghostty_defaults() {
-    local config_dir="$HOME/.config/ghostty" config_file="$HOME/.config/ghostty/config"
+    local config_dir="${HOME:?HOME is not set}/.config/ghostty" config_file="$config_dir/config"
     mkdir -p "$config_dir"
     [[ -f "$config_file" ]] || touch "$config_file"
 
@@ -500,7 +629,16 @@ verify_sha256_or_die() {
 
 # ---------------------------------------------------------------------------
 # 1. System update
+# --- preflight -------------------------------------------------------------
+# Everything above this point only defines things. This is the first code
+# that runs, and it runs before anything is installed or written.
+enable_failure_trap
+require_distro kali
+require_commands curl git gpg dpkg wget
+sudo_begin
+
 # ---------------------------------------------------------------------------
+section 1 "System update"
 # Always do this first. Updating and upgrading before installing anything
 # new means every step below is working against current package metadata
 # instead of fighting a stale cache. full-upgrade (not a plain upgrade) is
@@ -515,6 +653,7 @@ sudo apt-get autoremove -y
 # ---------------------------------------------------------------------------
 # 2. Shared /opt setup
 # ---------------------------------------------------------------------------
+section 2 "Shared /opt setup"
 # Sets /opt group-writable so the unprivileged mkdir -p/git clone calls in
 # later sections (CyberChef, priv-esc tree, payload scripts) don't need sudo.
 log_info "Preparing /opt for tool clones"
@@ -523,6 +662,7 @@ ensure_opt_dir
 # ---------------------------------------------------------------------------
 # 3. Browsers
 # ---------------------------------------------------------------------------
+section 3 "Browsers"
 log_info "Brave browser"
 apt_add_keyring_bin "https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg" /usr/share/keyrings/brave-browser-archive-keyring.gpg
 apt_add_sources_url "https://brave-browser-apt-release.s3.brave.com/brave-browser.sources" \
@@ -533,12 +673,14 @@ apt_install_if_missing brave-browser
 # ---------------------------------------------------------------------------
 # 4. Office tools
 # ---------------------------------------------------------------------------
+section 4 "Office tools"
 log_info "LibreOffice"
 apt_install_if_missing libreoffice
 
 # ---------------------------------------------------------------------------
 # 5. Build/dev toolchain
 # ---------------------------------------------------------------------------
+section 5 "Build/dev toolchain"
 # Not just "nice to have", several tools later in this script are built
 # from source rather than installed as packages (naabu and assetfinder need
 # Go, PimpMyKali-era tooling needed a JDK for some Java-based tools), and
@@ -553,6 +695,7 @@ apt_install_if_missing build-essential manpages-dev libpcap-dev libffi-dev libss
 # ---------------------------------------------------------------------------
 # 6. Python3 + pip3
 # ---------------------------------------------------------------------------
+section 6 "Python3 + pip3"
 # A huge amount of the pentest tooling in this script (Python pip tools
 # section, AutoRecon, pwncat, and more) is Python-based, so this needs to
 # be solid early. python3-dev specifically (headers, not just the
@@ -564,6 +707,7 @@ apt_install_if_missing git python3 python3-pip python3-dev curl
 # ---------------------------------------------------------------------------
 # 7. Fonts
 # ---------------------------------------------------------------------------
+section 7 "Fonts"
 # Purely cosmetic, but worth having before Terminal-Customization sets up a
 # themed prompt later: powerline-style prompts and icon fonts render as
 # broken boxes without glyph fonts like these already present on the system.
@@ -573,6 +717,7 @@ apt_install_if_missing fonts-powerline fonts-hack fonts-font-awesome fonts-power
 # ---------------------------------------------------------------------------
 # 8. VSCode
 # ---------------------------------------------------------------------------
+section 8 "VSCode"
 log_info "Visual Studio Code"
 apt_add_keyring_asc "https://packages.microsoft.com/keys/microsoft.asc" /usr/share/keyrings/microsoft.gpg
 apt_write_sources /etc/apt/sources.list.d/vscode.sources \
@@ -588,6 +733,7 @@ apt_install_if_missing code
 # ---------------------------------------------------------------------------
 # 9. Basic/system tools
 # ---------------------------------------------------------------------------
+section 9 "Basic/system tools"
 # Not pentest-specific, just the everyday utilities a box like this needs:
 # better process/disk visibility than the bare coreutils give you, a
 # friendlier pager, remote-access clients (ssh, rdesktop, freerdp-x11) for
@@ -611,6 +757,7 @@ configure_ghostty_defaults
 # ---------------------------------------------------------------------------
 # 10. Pentest tool apt packages
 # ---------------------------------------------------------------------------
+section 10 "Pentest tool apt packages"
 # Note: seclists is intentionally NOT installed here via apt - the
 # danielmiessler/SecLists git clone in the Payload/recon scripts section
 # below is kept current and is the single source of truth for wordlists
@@ -631,6 +778,7 @@ apt_install_if_missing python3-xlrd
 # ---------------------------------------------------------------------------
 # 11. searchsploit
 # ---------------------------------------------------------------------------
+section 11 "searchsploit"
 log_info "searchsploit"
 apt_install_if_missing exploitdb
 searchsploit -u
@@ -638,6 +786,7 @@ searchsploit -u
 # ---------------------------------------------------------------------------
 # 12. Python pip tools
 # ---------------------------------------------------------------------------
+section 12 "Python pip tools"
 # Every one of these except badchars turned out to be packaged by Kali
 # already, checked against Kali's own kali-rolling package index rather than
 # assumed. Distro packages are the supported route, they get security updates
@@ -660,6 +809,7 @@ pipx_install_if_missing badchars
 # ---------------------------------------------------------------------------
 # 13. CyberChef
 # ---------------------------------------------------------------------------
+section 13 "CyberChef"
 log_info "CyberChef"
 # CyberChef ships as a static, offline-capable single-page app, not a
 # package or a git repo, so a version-pinned release zip is the intended
@@ -691,6 +841,7 @@ fi
 # ---------------------------------------------------------------------------
 # 14. Enumeration tools
 # ---------------------------------------------------------------------------
+section 14 "Enumeration tools"
 # Where the "Pentest tool apt packages" section above installed individual
 # scanning tools, these three are automation wrappers around them, they
 # chain nmap and friends together into a full recon workflow instead of
@@ -723,12 +874,14 @@ naabu -version
 # ---------------------------------------------------------------------------
 # 15. Terminal customization
 # ---------------------------------------------------------------------------
+section 15 "Terminal customization"
 log_info "Terminal customization"
 clone_terminal_customization
 
 # ---------------------------------------------------------------------------
 # 16. Priv-esc tool tree
 # ---------------------------------------------------------------------------
+section 16 "Priv-esc tool tree"
 log_info "Priv-esc file structure"
 # Folders are created up front, split by OS and then by script type
 # (executable/PowerShell/other), so every git_clone_or_update call below has
@@ -812,6 +965,7 @@ git_clone_or_update "https://github.com/411Hall/JAWS" /opt/__PRIV_ESC/_WINDOWS/_
 # ---------------------------------------------------------------------------
 # 17. Payload/recon scripts
 # ---------------------------------------------------------------------------
+section 17 "Payload/recon scripts"
 log_info "Payload/recon scripts"
 mkdir -p /opt/_Payload_Scripts
 git_clone_or_update "https://github.com/swisskyrepo/PayloadsAllTheThings.git" /opt/_Payload_Scripts/PayloadsAllTheThings-swisskyrepo
@@ -842,6 +996,7 @@ go install github.com/tomnomnom/assetfinder@latest
 # ---------------------------------------------------------------------------
 # 18. Mega dir-busting wordlist
 # ---------------------------------------------------------------------------
+section 18 "Mega dir-busting wordlist"
 MEGA_DIRBUSTER="/opt/_Payload_Scripts/mega-dirbuster.txt"
 if [[ ! -f "$MEGA_DIRBUSTER" ]]; then
     # Merges the highest-value SecLists web-content wordlists into one
@@ -855,6 +1010,7 @@ fi
 # ---------------------------------------------------------------------------
 # 19. rockyou.txt UTF-8 fix
 # ---------------------------------------------------------------------------
+section 19 "rockyou.txt UTF-8 fix"
 ROCKYOU_DIR="$SECLISTS_DIR/Passwords/Leaked-Databases"
 if [[ ! -f "$ROCKYOU_DIR/rockyou.txt" ]]; then
     log_info "Extracting rockyou.txt"
@@ -871,6 +1027,7 @@ fi
 # ---------------------------------------------------------------------------
 # 20. ~/HACKING working directory
 # ---------------------------------------------------------------------------
+section 20 "~/HACKING working directory"
 # Scratch space for whatever engagement you're currently working on, loot,
 # scan output, notes, anything. 2775 (group-writable, setgid) matches the
 # same reasoning as /opt in ensure_opt_dir: usable without needing sudo for
@@ -880,6 +1037,7 @@ install -d -m 2775 "$HOME/HACKING"
 # ---------------------------------------------------------------------------
 # 21. ~/Dev folder
 # ---------------------------------------------------------------------------
+section 21 "~/Dev folder"
 # A blank slate for your own scripts and projects that aren't tied to a
 # specific engagement, deliberately separate from both ~/HACKING (scratch
 # space for engagement work) and /opt (reserved for the tool installs this
@@ -891,6 +1049,7 @@ mkdir -p "$HOME/Dev"
 # ---------------------------------------------------------------------------
 # 22. Sudo lecture / pwfeedback
 # ---------------------------------------------------------------------------
+section 22 "Sudo lecture / pwfeedback"
 # See add_sudo_lecture_config further up for what this actually configures
 # and why it's done as a sudoers.d drop-in. Worth having on a
 # box like this in particular, you'll be typing your password after nearly
@@ -900,6 +1059,7 @@ add_sudo_lecture_config
 # ---------------------------------------------------------------------------
 # 23. Final update pass
 # ---------------------------------------------------------------------------
+section 23 "Final update pass"
 # Runs again at the end, not just at the start, because several steps above
 # added new apt repos (Brave, VS Code). Those repos' own packages wouldn't
 # be picked up by the update at the top of this script, catching it now
@@ -913,6 +1073,7 @@ sudo apt-get autoremove -y
 # ---------------------------------------------------------------------------
 # 24. Reboot prompt
 # ---------------------------------------------------------------------------
+section 24 "Reboot prompt"
 # See confirm_reboot_prompt further up for why a reboot is actually worth
 # offering here rather than just ending the script.
 confirm_reboot_prompt

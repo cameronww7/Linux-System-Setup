@@ -76,6 +76,127 @@ WGET_OPTS=(--tries=3 --timeout=30 --retry-connrefused)
 # to reach the git subprocesses, not just this shell.
 export GIT_TERMINAL_PROMPT=0
 
+# --- failure reporting, cleanup, preflight ---------------------------------
+# These sections run strictly in order, and until now a failure partway
+# through was close to silent: the script stopped with bash's raw error and
+# no indication of which section died or that everything after it had been
+# skipped. The ERR trap below turns that into a named, numbered report.
+CURRENT_SECTION=""
+_TMPFILES=()
+_TMPDIRS=()
+SUDO_KEEPALIVE_PID=""
+
+# Registers a temp file or directory for removal on exit, however the script
+# exits. Previously every mktemp here was cleaned up only on the success
+# path, so a failed download or install left a .deb of up to ~100MB in /tmp.
+#
+# These are called separately after mktemp rather than wrapped in a
+# mktemp-and-register helper on purpose: such a helper only works when its
+# output is captured with $( ), which runs it in a subshell, so the array
+# append would happen in the subshell and be lost. Registering explicitly in
+# the caller is slightly more typing and actually works. Directories are
+# tracked apart from files because they need rm -rf, not rm -f.
+register_tmpfile() { _TMPFILES+=("$1"); }
+register_tmpdir()  { _TMPDIRS+=("$1"); }
+
+_cleanup() {
+    local f
+    for f in ${_TMPFILES[@]+"${_TMPFILES[@]}"}; do
+        [[ -n "$f" ]] && rm -f "$f"
+    done
+    for f in ${_TMPDIRS[@]+"${_TMPDIRS[@]}"}; do
+        [[ -n "$f" && "$f" == /tmp/* ]] && rm -rf "$f"
+    done
+    if [[ -n "$SUDO_KEEPALIVE_PID" ]]; then
+        kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    fi
+    return 0
+}
+
+_on_error() {
+    local code=$? line="$1" cmd="$2"
+    log_error "FAILED in section ${CURRENT_SECTION:-preflight} at line $line (exit $code)"
+    log_error "Command: $cmd"
+    log_error "Sections after this one did NOT run. This script is safe to re-run once the cause is fixed, it skips whatever already succeeded."
+}
+
+enable_failure_trap() {
+    trap '_on_error "$LINENO" "$BASH_COMMAND"' ERR
+    trap '_cleanup' EXIT
+}
+
+# Records which section is executing, for the ERR trap above. Deliberately
+# silent: each section already logs its own banner, and this only exists so a
+# failure can name where it happened.
+section() {
+    CURRENT_SECTION="$1 ($2)"
+}
+
+# Refuses to run on the wrong distro. Worth doing before anything mutates,
+# not because of the cosmetic "command not found" at the first package
+# install, but because of what runs before that: on the wrong target a
+# misinvoked run could otherwise reach the /opt ownership change and the
+# sudoers drop-in write before it failed. Matches ID or ID_LIKE from
+# /etc/os-release. SKIP_DISTRO_CHECK=1 overrides it for deliberate
+# off-label runs.
+require_distro() {
+    local want id id_like
+    if [[ "${SKIP_DISTRO_CHECK:-}" == "1" ]]; then
+        log_warn "SKIP_DISTRO_CHECK=1 set, not verifying this is $*"
+        return
+    fi
+    if [[ ! -r /etc/os-release ]]; then
+        log_error "/etc/os-release is unreadable, cannot confirm this machine is $*. Set SKIP_DISTRO_CHECK=1 to run anyway."
+        exit 1
+    fi
+    id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}")"
+    id_like="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID_LIKE:-}")"
+    for want in "$@"; do
+        if [[ "$id" == "$want" || " $id_like " == *" $want "* ]]; then
+            log_info "Target confirmed: $id"
+            return
+        fi
+    done
+    log_error "This script targets $*, but this machine reports ID=${id:-unknown} ID_LIKE=${id_like:-none}."
+    log_error "Refusing to run rather than making changes and failing halfway. Set SKIP_DISTRO_CHECK=1 to override."
+    exit 1
+}
+
+# Fails immediately if a command every later step depends on is absent,
+# rather than at the first step that happens to need it.
+require_commands() {
+    local cmd missing=()
+    for cmd in "$@"; do
+        command_exists "$cmd" || missing+=("$cmd")
+    done
+    if ((${#missing[@]})); then
+        log_error "Required command(s) not found: ${missing[*]}"
+        exit 1
+    fi
+}
+
+# Authenticates sudo once up front and keeps the timestamp warm for the rest
+# of the run. Without this, a long unprivileged stretch (big clones, builds,
+# downloads) can outlast sudo's default 15-minute timestamp, and the run then
+# stops at a bare "[sudo] password for ..." prompt with no context, possibly
+# long after you walked away. Also fails fast for a user who cannot sudo at
+# all, which nothing previously checked.
+sudo_begin() {
+    log_info "Authenticating sudo up front so the rest of the run doesn't stop to ask"
+    if ! sudo -v; then
+        log_error "sudo authentication failed. This script needs sudo for package installs and writes under /etc."
+        exit 1
+    fi
+    # Refreshes the timestamp every 50s, and exits on its own if the parent
+    # script is gone, so it can't outlive the run even if the trap is missed.
+    ( while true; do
+          sleep 50
+          kill -0 "$$" 2>/dev/null || exit 0
+          sudo -n true 2>/dev/null || exit 0
+      done ) &
+    SUDO_KEEPALIVE_PID=$!
+}
+
 # --- general helpers -------------------------------------------------------
 # Everything in this section is distro-agnostic and also appears in
 # Gnome_Setup.sh and Kali_Setup.sh. See the note in the header about why
@@ -107,9 +228,17 @@ command_exists() {
 # That's the difference between this and a blunt `chmod 777`, which would
 # also let any user on the box write here, not just the group we intend.
 ensure_opt_dir() {
-    if [[ ! -d /opt ]] || [[ "$(stat -c '%a' /opt)" != "2775" ]]; then
-        log_info "Preparing /opt (group-writable, setgid)"
-        sudo install -d -m 2775 -o "$USER" -g "$(id -gn)" /opt
+    # Checks owner as well as mode. The old guard looked only at the mode, so
+    # an /opt already at 2775 but owned by someone else silently passed, while
+    # a correct-owner-but-wrong-mode /opt got re-chowned on every run.
+    # $USER isn't guaranteed to be exported (su, cron, some containers), and
+    # under `set -u` an unset $USER would abort here, hence the fallback.
+    local want_user="${USER:-$(id -un)}"
+    if [[ ! -d /opt ]] \
+        || [[ "$(stat -c '%a' /opt 2>/dev/null)" != "2775" ]] \
+        || [[ "$(stat -c '%U' /opt 2>/dev/null)" != "$want_user" ]]; then
+        log_info "Preparing /opt (group-writable, setgid, owned by $want_user)"
+        sudo install -d -m 2775 -o "$want_user" -g "$(id -gn)" /opt
     fi
 }
 
@@ -310,7 +439,7 @@ PYEOF
 # after the fact, and a config that already sets, say, a theme but no window
 # size still picks up the window size on a re-run.
 configure_ghostty_defaults() {
-    local config_dir="$HOME/.config/ghostty" config_file="$HOME/.config/ghostty/config"
+    local config_dir="${HOME:?HOME is not set}/.config/ghostty" config_file="$config_dir/config"
     mkdir -p "$config_dir"
     [[ -f "$config_file" ]] || touch "$config_file"
 
@@ -508,7 +637,16 @@ dnf_write_repo_if_absent() {
 
 # ---------------------------------------------------------------------------
 # 1. System update
+# --- preflight -------------------------------------------------------------
+# Everything above this point only defines things. This is the first code
+# that runs, and it runs before anything is installed or written.
+enable_failure_trap
+require_distro fedora
+require_commands curl git gpg rpm
+sudo_begin
+
 # ---------------------------------------------------------------------------
+section 1 "System update"
 # Always do this first. Updating and upgrading before installing anything
 # new means every step below is working against current package metadata
 # and current versions, instead of fighting a stale cache or installing on
@@ -521,6 +659,7 @@ sudo dnf autoremove -y
 # ---------------------------------------------------------------------------
 # 2. Base dev tools
 # ---------------------------------------------------------------------------
+section 2 "Base dev tools"
 # The baseline every other step, and honestly most day-to-day work, ends up
 # assuming exists: a compiler toolchain (the Development Tools group,
 # Fedora's equivalent of Debian's build-essential), Python, git, and the
@@ -538,6 +677,7 @@ dnf_group_install "development-tools"
 # ---------------------------------------------------------------------------
 # 3. Browsers
 # ---------------------------------------------------------------------------
+section 3 "Browsers"
 log_info "Brave browser"
 # Brave publishes the .repo file itself, so it's fetched rather than
 # transcribed. The vendor file uses $basearch, where this script previously
@@ -554,6 +694,7 @@ dnf_install_if_missing brave-browser
 # ---------------------------------------------------------------------------
 # 4. Productivity apps
 # ---------------------------------------------------------------------------
+section 4 "Productivity apps"
 # Same app list as Gnome_Setup.sh, but Fedora's ecosystem doesn't have an
 # official rpm/dnf-repo option for every one of them, so the install method
 # splits into three trust tiers here, in priority order, dnf/RPM Fusion
@@ -673,6 +814,7 @@ if [[ ! -x "$SIGNAL_BIN" ]]; then
     ensure_opt_dir
     sudo install -d -m 0755 "$SIGNAL_DIR"
     signal_tmp="$(mktemp -d)"
+    register_tmpdir "$signal_tmp"
     log_info "Downloading Signal AppImage + detached signature"
     curl "${CURL_OPTS[@]}" -o "$signal_tmp/signal.AppImage" \
         "https://updates.signal.org/desktop/signal-desktop.AppImage"
@@ -761,6 +903,7 @@ snap_install_if_missing obsidian obsidian
 # ---------------------------------------------------------------------------
 # 5. Quality-of-life tools
 # ---------------------------------------------------------------------------
+section 5 "Quality-of-life tools"
 # Small utilities that make the box nicer to actually live in day to day: a
 # lightweight text editor for quick edits, better process/disk visibility
 # than the bare coreutils give you, a friendlier pager, two terminal
@@ -800,6 +943,7 @@ configure_ghostty_defaults
 # ---------------------------------------------------------------------------
 # 6. Pin favorites
 # ---------------------------------------------------------------------------
+section 6 "Pin favorites"
 # Pins the key daily-driver apps to the GNOME Shell dash, alongside
 # whatever's already pinned there, rather than replacing the list outright.
 # Each .desktop ID below was checked against the actual installed package,
@@ -835,6 +979,7 @@ pin_gnome_favorites \
 # ---------------------------------------------------------------------------
 # 7. Terminal customization
 # ---------------------------------------------------------------------------
+section 7 "Terminal customization"
 # Only clones the repo here, deliberately doesn't run or configure anything
 # from it. Shell prompt/plugin setup is a matter of personal taste that
 # changes far more often than a system provisioning script should, keeping
@@ -847,6 +992,7 @@ clone_terminal_customization
 # ---------------------------------------------------------------------------
 # 8. ~/Dev folder
 # ---------------------------------------------------------------------------
+section 8 "~/Dev folder"
 # A blank slate for your own projects. Deliberately separate from /opt
 # (reserved for the tool installs this script itself manages), so nothing
 # you create here is ever at risk of being touched by a future re-run.
@@ -856,6 +1002,7 @@ mkdir -p "$HOME/Dev"
 # ---------------------------------------------------------------------------
 # 9. Sudo lecture / pwfeedback
 # ---------------------------------------------------------------------------
+section 9 "Sudo lecture / pwfeedback"
 # See add_sudo_lecture_config further up for what this actually configures
 # and why it's done as a sudoers.d drop-in.
 add_sudo_lecture_config
@@ -863,6 +1010,7 @@ add_sudo_lecture_config
 # ---------------------------------------------------------------------------
 # 10. Final update pass
 # ---------------------------------------------------------------------------
+section 10 "Final update pass"
 # Runs again at the end, not just at the start, because several steps above
 # added new dnf repos. Those repos' own packages (and anything else that
 # became available in the meantime) wouldn't be picked up by the update at
@@ -875,6 +1023,7 @@ sudo dnf autoremove -y
 # ---------------------------------------------------------------------------
 # 11. Reboot prompt
 # ---------------------------------------------------------------------------
+section 11 "Reboot prompt"
 # See confirm_reboot_prompt further up for why a reboot is actually worth
 # offering here rather than just ending the script.
 confirm_reboot_prompt
