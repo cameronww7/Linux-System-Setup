@@ -20,17 +20,17 @@
 #     tool someone added later, to catch a machine up that's fallen behind,
 #     and it will only do the work that's still actually needed instead of
 #     erroring out on things that already exist or duplicating clones.
-#   - Self-locating: SCRIPT_DIR/REPO_ROOT below figure out where this repo
-#     actually lives on disk at runtime (see the comment above them), so
-#     cloning this repo to a different path, or running the script from a
-#     different working directory, never breaks the `source lib/common.sh`
-#     line further down.
-#   - Shared helpers live in lib/common.sh, not in this file. Logging,
-#     git clone/update, the shared /opt setup, sudo config, the reboot
-#     prompt, all of that is defined once there and sourced here. This
-#     script also defines its own apt/pip helpers just below, specific to
-#     Kali's much longer tool list, that Gnome_Setup.sh and Fedora_Setup.sh
-#     don't need.
+#   - Standalone: this file has no dependencies on the rest of the repo.
+#     It doesn't source anything, doesn't read any data files, and doesn't
+#     care where it lives on disk. Copy just this one .sh to a machine and
+#     run it. Every helper it needs is defined below.
+#   - That standalone-ness is deliberate, and it costs something: the
+#     general helpers below also appear in the sibling setup scripts, so a
+#     fix to one of them has to be made in each script that has it. That
+#     trade was made on purpose, reading one file top to bottom is worth
+#     more here than never repeating a function. If you change a helper,
+#     grep the sibling scripts for the same name. The apt and pip helpers
+#     further down are specific to Kali's much longer tool list.
 #   - Shell/terminal customization (oh-my-zsh, zsh plugins, powerlevel10k,
 #     .zshrc) is fully delegated to the Terminal-Customization repo cloned
 #     further down, this script does not touch zsh, your shell config, or
@@ -69,14 +69,245 @@ if [[ $EUID -eq 0 ]]; then
     exit 1
 fi
 
-# Resolve this script's real directory and the repo root above it, using
-# BASH_SOURCE (not $0, which can be wrong when a script is sourced) so this
-# works no matter where the repo is cloned to or what directory you run it
-# from.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-# shellcheck source=../lib/common.sh
-source "$REPO_ROOT/lib/common.sh"
+TERMINAL_CUSTOMIZATION_REPO="https://github.com/cameronww7/Terminal-Customization"
+TERMINAL_CUSTOMIZATION_DIR="/opt/Terminal-Customization"
+SUDOERS_DROPIN="/etc/sudoers.d/99-linux-system-setup"
+
+# --- general helpers -------------------------------------------------------
+# Everything in this section is distro-agnostic and also appears in
+# Fedora_Setup.sh and Gnome_Setup.sh. See the note in the header about why
+# these are duplicated rather than shared.
+
+# Three log levels, each with its own bracketed tag ([*]/[!]/[x]) so the
+# output is easy to scan and easy to grep. Warnings and errors go to stderr,
+# not stdout, so redirecting a run's normal output to a log file still lets
+# problems show up on the terminal.
+log_info()  { printf '\n[*] %s\n' "$*"; }
+log_warn()  { printf '\n[!] %s\n' "$*" >&2; }
+log_error() { printf '\n[x] %s\n' "$*" >&2; }
+
+# `command -v` checks the current $PATH the same way the shell would when
+# you actually run the command, which is what we care about here, not just
+# whether a package happens to be installed (a package can be installed
+# with its binary somewhere unusual, or a binary can exist without its
+# "parent" package being installed at all, e.g. something built from source).
+command_exists() {
+    command -v "$1" &>/dev/null
+}
+
+# Creates /opt as a shared, group-writable (not world-writable) directory so
+# later steps can git clone into it without needing sudo for every clone.
+# 2775 = rwxrwsr-x: the setgid bit (the leading 2) makes every new file or
+# folder created inside /opt inherit /opt's group instead of the creating
+# user's default group, so clones made by different tools/steps stay
+# consistently group-writable without each one having to set that itself.
+# That's the difference between this and a blunt `chmod 777`, which would
+# also let any user on the box write here, not just the group we intend.
+ensure_opt_dir() {
+    if [[ ! -d /opt ]] || [[ "$(stat -c '%a' /opt)" != "2775" ]]; then
+        log_info "Preparing /opt (group-writable, setgid)"
+        sudo install -d -m 2775 -o "$USER" -g "$(id -gn)" /opt
+    fi
+}
+
+# Clones a repo if it isn't there yet, or fast-forward pulls it if it is.
+# $1 = repo URL, $2 = destination dir.
+# --ff-only instead of a plain `git pull` is deliberate: these are tool
+# repos we don't expect local changes in. If a fast-forward isn't possible
+# (upstream history was rewritten, or someone made local edits by hand),
+# this fails loudly instead of silently creating a merge commit or, worse,
+# silently overwriting something you meant to keep.
+git_clone_or_update() {
+    local repo_url="$1" dest_dir="$2"
+    if [[ -d "$dest_dir/.git" ]]; then
+        log_info "Updating existing clone: $dest_dir"
+        git -C "$dest_dir" pull --ff-only
+    else
+        log_info "Cloning $repo_url -> $dest_dir"
+        mkdir -p "$(dirname "$dest_dir")"
+        git clone "$repo_url" "$dest_dir"
+    fi
+}
+
+# Thin, purpose-specific wrapper around git_clone_or_update so the call site
+# further down doesn't need to know Terminal-Customization's repo URL or its
+# install path, both live in the two constants at the top of this file.
+clone_terminal_customization() {
+    ensure_opt_dir
+    git_clone_or_update "$TERMINAL_CUSTOMIZATION_REPO" "$TERMINAL_CUSTOMIZATION_DIR"
+}
+
+# Configures two small sudo quality-of-life settings: pwfeedback (show
+# asterisks while typing your password, most distros ship this off by
+# default) and a lecture message shown on every sudo call, not just the
+# first one per session/machine like sudo's own default behavior.
+#
+# Why a sudoers.d drop-in instead of editing /etc/sudoers directly: a typo
+# in /etc/sudoers itself can leave sudo completely broken for everyone on
+# the machine, with no working sudo left to fix sudo with. Drop-in files
+# under /etc/sudoers.d/ are included automatically, get validated
+# independently (see the visudo -c check below), and if something's wrong
+# with this one specifically, it's a single file to delete rather than a
+# live edit to a file you really cannot afford to get wrong.
+add_sudo_lecture_config() {
+    log_info "Configuring sudo pwfeedback + lecture message"
+
+    # The lecture art used to live in lib/sudo_lecture.txt. It's inlined here
+    # so this script needs nothing else from the repo. The heredoc is quoted
+    # so the shell leaves it alone, and the \033 sequences are literal text
+    # at this point, printf %b is what turns them into real escape bytes.
+    local lecture_art
+    lecture_art="$(cat <<'LECTURE_ART'
+
+     \033[00;32m  \\^V//
+     \033[00;33m  |\033[01;37m. \033[01;37m.\033[00;33m|   \033[01;34m I AM (G)ROOT!
+     \033[00;32m- \033[00;33m\\ - / \033[00;32m_
+     \033[00;33m \\_| |_/
+     \033[00;33m   \\ \\
+     \033[00;31m __\033[00;33m/\033[00;31m_\033[00;33m/\033[00;31m__
+     \033[00;31m|_______|  \033[00;37m With great power comes great responsibility.
+     \033[00;31m \\     /   \033[00;37m Use sudo wisely.
+     \033[00;31m  \\___/
+\033[0m
+LECTURE_ART
+)"
+    printf '%b\n' "$lecture_art" | sudo tee /etc/sudo_lecture.txt >/dev/null
+
+    sudo install -m 0440 /dev/stdin "$SUDOERS_DROPIN" <<-EOF
+	Defaults    pwfeedback
+	Defaults    lecture=always
+	Defaults    lecture_file=/etc/sudo_lecture.txt
+	EOF
+
+    # Belt and suspenders: syntax-check the file we just wrote before
+    # trusting it. sudo silently ignores an invalid drop-in with just a
+    # warning rather than failing outright, so without this check a typo
+    # here could sit unnoticed instead of being caught immediately.
+    if ! sudo visudo -c -f "$SUDOERS_DROPIN" &>/dev/null; then
+        log_error "Generated $SUDOERS_DROPIN failed visudo syntax check, removing it"
+        sudo rm -f "$SUDOERS_DROPIN"
+        return 1
+    fi
+}
+
+# Installs snapd if it's not present, then waits for it to be ready. Unlike
+# Fedora, Debian/Ubuntu/Kali already ship the /snap -> /var/lib/snapd/snap
+# symlink that classic-confinement snaps need to resolve their libraries, so
+# there's nothing to link here.
+#
+# The seed wait matters: a freshly installed snapd needs a moment to finish
+# its first-boot "seeding" before it'll accept any install. Skip the wait and
+# `snap install` fails outright with "too early for operation, device not yet
+# seeded". `snap wait system seed.loaded` blocks until it's safe to proceed,
+# and returns immediately if seeding already finished.
+# Called internally by snap_install_if_missing, no need to call it directly.
+ensure_snapd() {
+    if ! command_exists snap; then
+        log_info "Installing snapd"
+        sudo apt-get install -y snapd
+        sudo systemctl enable --now snapd.socket
+    fi
+    sudo snap wait system seed.loaded
+}
+
+# Install path for apps that publish no apt package (see the comment above
+# each call site for the per-app reasoning). $1 = snap package name.
+# $2 (optional) = the binary name that app's official installer normally puts
+# on $PATH, checked first so a copy installed some other way isn't
+# duplicated. Note the "already installed" check below queries snapd directly
+# (`snap list`) rather than using $2/command_exists for that half of the job:
+# a snap's own binary is only added to $PATH via a profile.d script that a
+# currently-running shell won't have re-sourced, so command_exists would
+# wrongly report "not installed" immediately after a real, successful install
+# within the same script run.
+snap_install_if_missing() {
+    local snap_name="$1" bin_name="${2:-}"
+    if [[ -n "$bin_name" ]] && command_exists "$bin_name"; then
+        log_info "$bin_name already installed outside snap, skipping $snap_name"
+        return
+    fi
+    ensure_snapd
+    if snap list "$snap_name" &>/dev/null; then
+        log_info "$snap_name already installed (snap), skipping"
+    else
+        # --classic: unconfined/full-system-access. Required for the snaps
+        # this script installs (snapd refuses a plain confined install for
+        # packages that declare classic confinement).
+        log_info "Installing $snap_name via snap"
+        sudo snap install --classic "$snap_name"
+    fi
+}
+
+# Sets Ghostty's starting defaults: the GitHub Dark color theme and a
+# 140x40 (columns x rows) startup window size. The theme ships bundled as
+# one of Ghostty's own built-in themes (confirmed via `ghostty +list-themes`,
+# it's listed under Ghostty's own "resources", not something fetched from a
+# third party), so this is all plain config writes, no external theme file
+# to download, host, or verify.
+#
+# Each key is handled independently: a key already present in the config is
+# left exactly as it is, and only the missing ones get appended. That way it
+# sets the initial defaults without ever clobbering a value picked by hand
+# after the fact, and a config that already sets, say, a theme but no window
+# size still picks up the window size on a re-run.
+configure_ghostty_defaults() {
+    local config_dir="$HOME/.config/ghostty" config_file="$HOME/.config/ghostty/config"
+    mkdir -p "$config_dir"
+    [[ -f "$config_file" ]] || touch "$config_file"
+
+    local key value
+    # Parallel arrays rather than an associative array: the write order below
+    # should be stable and match the order these are declared in, which bash
+    # associative arrays don't guarantee.
+    local keys=(theme window-width window-height)
+    local values=("GitHub Dark" 140 40)
+
+    local i
+    for i in "${!keys[@]}"; do
+        key="${keys[$i]}"
+        value="${values[$i]}"
+        if grep -q "^${key}[[:space:]]*=" "$config_file"; then
+            log_info "Ghostty ${key} already set, leaving it alone"
+            continue
+        fi
+        # A hand-edited config whose last line has no trailing newline would
+        # otherwise get this appended onto the end of that line, silently
+        # corrupting both it and this one.
+        if [[ -s "$config_file" && -n "$(tail -c 1 "$config_file")" ]]; then
+            printf '\n' >>"$config_file"
+        fi
+        log_info "Setting Ghostty ${key}: ${value}"
+        printf '%s = %s\n' "$key" "$value" >>"$config_file"
+    done
+}
+
+# Offers to reboot once everything else is done. Genuinely worth asking for,
+# not just a nicety: kernel/systemd updates from the "update" steps in this
+# script don't take effect until reboot, new group memberships need a fresh
+# login session to apply, and the sudoers changes made by
+# add_sudo_lecture_config are the kind of thing you want to confirm actually
+# took effect cleanly.
+confirm_reboot_prompt() {
+    local reply
+    # Lets a non-interactive or chained run (CI, a provisioning tool calling
+    # this script for you) skip the interactive prompt and just reboot.
+    if [[ "${AUTO_REBOOT:-}" == "yes" ]]; then
+        log_info "AUTO_REBOOT=yes set, rebooting now"
+        sudo reboot
+        return
+    fi
+
+    if [[ ! -t 0 ]]; then
+        log_warn "Setup finished. Non-interactive shell detected, skipping reboot prompt. Reboot manually when convenient."
+        return
+    fi
+
+    read -r -p $'\nSetup finished. Reboot now? [y/N] ' reply
+    case "$reply" in
+        [yY]|[yY][eE][sS]) sudo reboot ;;
+        *) log_info "Skipping reboot. Remember to reboot before relying on all changes." ;;
+    esac
+}
 
 # --- apt-specific idempotency helpers (mirrors Gnome_Setup.sh) ------------
 # These, plus pip_install_if_missing just below, are how every install in
@@ -533,11 +764,11 @@ mkdir -p "$HOME/Dev"
 # ---------------------------------------------------------------------------
 # 22. Sudo lecture / pwfeedback
 # ---------------------------------------------------------------------------
-# See add_sudo_lecture_config in lib/common.sh for what this actually
-# configures and why it's done as a sudoers.d drop-in. Worth having on a
+# See add_sudo_lecture_config further up for what this actually configures
+# and why it's done as a sudoers.d drop-in. Worth having on a
 # box like this in particular, you'll be typing your password after nearly
 # every other command.
-add_sudo_lecture_config "$REPO_ROOT"
+add_sudo_lecture_config
 
 # ---------------------------------------------------------------------------
 # 23. Final update pass
@@ -555,6 +786,6 @@ sudo apt-get autoremove -y
 # ---------------------------------------------------------------------------
 # 24. Reboot prompt
 # ---------------------------------------------------------------------------
-# See confirm_reboot_prompt in lib/common.sh for why a reboot is actually
-# worth offering here rather than just ending the script.
+# See confirm_reboot_prompt further up for why a reboot is actually worth
+# offering here rather than just ending the script.
 confirm_reboot_prompt
