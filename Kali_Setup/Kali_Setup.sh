@@ -327,7 +327,7 @@ confirm_reboot_prompt() {
 }
 
 # --- apt-specific idempotency helpers (mirrors Gnome_Setup.sh) ------------
-# These, plus pip_install_if_missing just below, are how every install in
+# These, plus pipx_install_if_missing just below, are how every install in
 # this script stays idempotent. Read through them once, everything past
 # this point is just these five functions called over and over with
 # different arguments.
@@ -432,20 +432,52 @@ apt_write_sources() {
     fi
 }
 
-# Installs a pip package if it isn't already present. Checking via `pip
-# show` rather than trying to import the module means this works even for
-# packages whose importable name differs from their pypi name, and doesn't
-# require guessing what the module is called. $1 = package name to check,
-# $2 = install spec (pypi name, or git+URL / package name if different, see
-# autorecon and pwncat below for examples where the two aren't the same).
-pip_install_if_missing() {
+# Installs a Python *application* into its own isolated venv via pipx.
+# $1 = name to check, $2 = install spec (pypi name or git+URL when they
+# differ, see pwncat below).
+#
+# This replaced a pip_install_if_missing helper that ran
+# `sudo python3 -m pip install`. That no longer works at all: Kali marks its
+# system Python as externally-managed (PEP 668), so pip refuses to install
+# into it, and under `set -e` the first such call aborted the whole run
+# roughly halfway through. Most of what that helper installed turned out to
+# be packaged by Kali itself and moved into the apt call further down; only
+# genuine standalone applications are left here, which is what pipx is for.
+#
+# Deliberately no sudo: pipx installs per-user under ~/.local, and running it
+# as root would put the venv in root's home where this user's shell can't see
+# the resulting binary.
+pipx_install_if_missing() {
     local pkg="$1" install_spec="${2:-$1}"
-    if python3 -m pip show "$pkg" &>/dev/null; then
-        log_info "$pkg already installed (pip), skipping"
+    if pipx list --short 2>/dev/null | awk '{print $1}' | grep -qxF "$pkg"; then
+        log_info "$pkg already installed (pipx), skipping"
     else
-        log_info "Installing (pip): $pkg"
-        sudo python3 -m pip install "$install_spec"
+        log_info "Installing (pipx): $pkg"
+        pipx install "$install_spec"
     fi
+}
+
+# Downloads a pinned artifact and verifies it before it ever appears at its
+# final path. $1 = URL, $2 = final destination, $3 = expected sha256.
+#
+# The download goes to a .part file and is only moved into place once the
+# checksum matches. That ordering is the whole point. The previous code
+# wget'd straight to the final filename and guarded the whole block on that
+# filename existing, so an interrupted transfer left a truncated file sitting
+# at the real path, and every later run then skipped both the re-download and
+# the checksum check, using the bad file unverified forever. A checksum that
+# only runs on the same invocation that downloaded is not much of a checksum.
+download_verified() {
+    local url="$1" dest="$2" expected="$3" tmp="${2}.part"
+    if [[ -f "$dest" ]]; then
+        log_info "$(basename "$dest") already present, skipping"
+        return
+    fi
+    log_info "Downloading $(basename "$dest")"
+    rm -f "$tmp"
+    wget "${WGET_OPTS[@]}" -O "$tmp" "$url"
+    verify_sha256_or_die "$tmp" "$expected"
+    mv "$tmp" "$dest"
 }
 
 # Fails loudly if a downloaded file's sha256 doesn't match what's expected.
@@ -592,8 +624,9 @@ apt_install_if_missing gobuster sslscan nikto joomscan wpscan smbmap enum4linux 
     ffuf nbtscan nmap onesixtyone oscanner smbclient snmp sipvicious tnscmd10g whatweb \
     smtp-user-enum nishang finalrecon feroxbuster impacket-scripts redis-tools wkhtmltopdf crunch
 
-# Windows-Exploit-Suggester dependency
-pip_install_if_missing xlrd
+# Windows-Exploit-Suggester dependency. Kali packages this, so it comes from
+# apt rather than pip.
+apt_install_if_missing python3-xlrd
 
 # ---------------------------------------------------------------------------
 # 11. searchsploit
@@ -605,17 +638,24 @@ searchsploit -u
 # ---------------------------------------------------------------------------
 # 12. Python pip tools
 # ---------------------------------------------------------------------------
-log_info "Python pip tools"
-pip_install_if_missing termcolor
-pip_install_if_missing badchars
-pip_install_if_missing requests
-pip_install_if_missing dnspython
-pip_install_if_missing psutil
-pip_install_if_missing pwntools
-# impacket (pip library, for scripting/imports) is distinct from the
-# impacket-scripts apt package (standalone CLI tools) installed above -
-# both are intentionally kept.
-pip_install_if_missing impacket
+# Every one of these except badchars turned out to be packaged by Kali
+# already, checked against Kali's own kali-rolling package index rather than
+# assumed. Distro packages are the supported route, they get security updates
+# with the rest of the system, and they sidestep PEP 668 entirely.
+#
+# impacket as a library (python3-impacket, for scripting and imports) is
+# still distinct from the impacket-scripts apt package of standalone CLI
+# tools installed above. Both are intentionally kept.
+log_info "Python libraries (from Kali's own packages)"
+apt_install_if_missing python3-termcolor python3-requests python3-dnspython \
+    python3-psutil python3-pwntools python3-impacket
+
+# badchars is the one with no Kali package in any form (confirmed against the
+# package index), and it's a standalone CLI generator rather than a library,
+# so pipx is the right home for it.
+log_info "Python applications (pipx)"
+apt_install_if_missing pipx
+pipx_install_if_missing badchars
 
 # ---------------------------------------------------------------------------
 # 13. CyberChef
@@ -627,11 +667,25 @@ log_info "CyberChef"
 CYBERCHEF_DIR="/opt/CyberChef"
 CYBERCHEF_VERSION="v9.32.3"
 mkdir -p "$CYBERCHEF_DIR"
-if [[ ! -f "$CYBERCHEF_DIR/CyberChef_${CYBERCHEF_VERSION}.zip" ]]; then
-    wget -P "$CYBERCHEF_DIR" "https://github.com/gchq/CyberChef/releases/download/${CYBERCHEF_VERSION}/CyberChef_${CYBERCHEF_VERSION}.zip"
+# The unzip is guarded on a version stamp rather than on index.html existing.
+# With the old guard, bumping CYBERCHEF_VERSION downloaded the new zip and
+# then skipped the unzip, because index.html was already there from the
+# previous version, so the pin moved but the installed app didn't. The stamp
+# makes "which version is actually unpacked here" explicit and checkable.
+CYBERCHEF_ZIP="$CYBERCHEF_DIR/CyberChef_${CYBERCHEF_VERSION}.zip"
+CYBERCHEF_STAMP="$CYBERCHEF_DIR/.installed-version"
+if [[ ! -f "$CYBERCHEF_ZIP" ]]; then
+    log_info "Downloading CyberChef ${CYBERCHEF_VERSION}"
+    wget "${WGET_OPTS[@]}" -O "$CYBERCHEF_ZIP.part" \
+        "https://github.com/gchq/CyberChef/releases/download/${CYBERCHEF_VERSION}/CyberChef_${CYBERCHEF_VERSION}.zip"
+    mv "$CYBERCHEF_ZIP.part" "$CYBERCHEF_ZIP"
 fi
-if [[ ! -f "$CYBERCHEF_DIR/index.html" ]]; then
-    unzip -o "$CYBERCHEF_DIR/CyberChef_${CYBERCHEF_VERSION}.zip" -d "$CYBERCHEF_DIR"
+if [[ ! -f "$CYBERCHEF_STAMP" ]] || [[ "$(cat "$CYBERCHEF_STAMP")" != "$CYBERCHEF_VERSION" ]]; then
+    log_info "Unpacking CyberChef ${CYBERCHEF_VERSION}"
+    unzip -o "$CYBERCHEF_ZIP" -d "$CYBERCHEF_DIR"
+    printf '%s\n' "$CYBERCHEF_VERSION" > "$CYBERCHEF_STAMP"
+else
+    log_info "CyberChef ${CYBERCHEF_VERSION} already unpacked, skipping"
 fi
 
 # ---------------------------------------------------------------------------
@@ -640,10 +694,14 @@ fi
 # Where the "Pentest tool apt packages" section above installed individual
 # scanning tools, these three are automation wrappers around them, they
 # chain nmap and friends together into a full recon workflow instead of
-# you running each tool by hand. Installed via pip/git clone instead of
-# apt because none of them ship an apt package.
-log_info "AutoRecon - https://github.com/Tib3rius/AutoRecon"
-pip_install_if_missing autorecon "git+https://github.com/Tib3rius/AutoRecon.git"
+# you running each tool by hand.
+#
+# AutoRecon used to be installed from git via pip. Kali packages it directly,
+# and it's the same upstream project: Tib3rius/AutoRecon now redirects to
+# AutoRecon/AutoRecon, which is the Homepage on Kali's package. Confirmed the
+# redirect rather than assuming the names matched.
+log_info "AutoRecon - https://github.com/AutoRecon/AutoRecon"
+apt_install_if_missing autorecon
 
 log_info "nmapAutomator - https://github.com/21y4d/nmapAutomator"
 git_clone_or_update "https://github.com/21y4d/nmapAutomator.git" /opt/_Tools/nmapAutomator
@@ -691,14 +749,17 @@ log_info "Linux priv-esc scripts"
 # doesn't publish a checksum file in its releases (checked directly, no
 # .sha256/SHASUMS asset exists), so verify_sha256_or_die above checks
 # against hashes this repo computed itself at pin time, not a vendor one.
+#
+# Bumping PEASS_TAG means updating the four hashes below too. The files are
+# keyed by name rather than by tag, so a bump needs the old files removed to
+# take effect; download_verified logs "already present, skipping" in that
+# case rather than pretending it fetched the new release.
 PEASS_TAG="20260814-55a4f278"
 PEASS_RELEASE="https://github.com/carlospolop/PEASS-ng/releases/download/${PEASS_TAG}"
 LINPEAS_DIR="/opt/__PRIV_ESC/_LINUX/0-Start_linPEAS-carlospolop"
 mkdir -p "$LINPEAS_DIR"
-if [[ ! -f "$LINPEAS_DIR/linpeas.sh" ]]; then
-    wget -P "$LINPEAS_DIR" "$PEASS_RELEASE/linpeas.sh"
-    verify_sha256_or_die "$LINPEAS_DIR/linpeas.sh" "06f94651d916b4f0faca4433517e01af50f8ae97f18c9e65e3148b5032445f57"
-fi
+download_verified "$PEASS_RELEASE/linpeas.sh" "$LINPEAS_DIR/linpeas.sh" \
+    "06f94651d916b4f0faca4433517e01af50f8ae97f18c9e65e3148b5032445f57"
 
 git_clone_or_update "https://github.com/rebootuser/LinEnum.git" /opt/__PRIV_ESC/_LINUX/1_LinEnum-rebootuser
 git_clone_or_update "https://github.com/redcode-labs/Citadel.git" /opt/__PRIV_ESC/_LINUX/Citadel-redcode-labs
@@ -711,18 +772,12 @@ git_clone_or_update "https://github.com/ohpe/juicy-potato.git" /opt/__PRIV_ESC/_
 log_info "Windows priv-esc scripts"
 WINPEAS_DIR="/opt/__PRIV_ESC/_WINDOWS/0-Start_winPEAS-carlospolop"
 mkdir -p "$WINPEAS_DIR"
-if [[ ! -f "$WINPEAS_DIR/winPEAS.bat" ]]; then
-    wget -P "$WINPEAS_DIR" "$PEASS_RELEASE/winPEAS.bat"
-    verify_sha256_or_die "$WINPEAS_DIR/winPEAS.bat" "11e4ea92ce2465f3d30c5a56fd4aeba2aecaf4d1c2670ac42bd61c4db2becf87"
-fi
-if [[ ! -f "$WINPEAS_DIR/winPEASx64.exe" ]]; then
-    wget -P "$WINPEAS_DIR" "$PEASS_RELEASE/winPEASx64.exe"
-    verify_sha256_or_die "$WINPEAS_DIR/winPEASx64.exe" "5077beb3ac63049ff67c436b26f781a2bd08c7d7b182308ac868bef135b76840"
-fi
-if [[ ! -f "$WINPEAS_DIR/winPEASx86.exe" ]]; then
-    wget -P "$WINPEAS_DIR" "$PEASS_RELEASE/winPEASx86.exe"
-    verify_sha256_or_die "$WINPEAS_DIR/winPEASx86.exe" "ba1d155fe2eb8243b45e9c1f5c13c482697f196e3a012e81dbe021f780f49dc1"
-fi
+download_verified "$PEASS_RELEASE/winPEAS.bat" "$WINPEAS_DIR/winPEAS.bat" \
+    "11e4ea92ce2465f3d30c5a56fd4aeba2aecaf4d1c2670ac42bd61c4db2becf87"
+download_verified "$PEASS_RELEASE/winPEASx64.exe" "$WINPEAS_DIR/winPEASx64.exe" \
+    "5077beb3ac63049ff67c436b26f781a2bd08c7d7b182308ac868bef135b76840"
+download_verified "$PEASS_RELEASE/winPEASx86.exe" "$WINPEAS_DIR/winPEASx86.exe" \
+    "ba1d155fe2eb8243b45e9c1f5c13c482697f196e3a012e81dbe021f780f49dc1"
 
 git_clone_or_update "https://github.com/AonCyberLabs/Windows-Exploit-Suggester.git" /opt/__PRIV_ESC/_WINDOWS/_OTHER/Windows-Exploit-Suggester-AonCyberLabs
 WES_NOTES="/opt/__PRIV_ESC/_WINDOWS/_OTHER/howToUpdateWindowsExploiter.txt"
@@ -767,7 +822,14 @@ git_clone_or_update "https://github.com/Gr1mmie/sumrecon.git" /opt/_Payload_Scri
 SECLISTS_DIR="/opt/_Payload_Scripts/SecLists-danielmiessler"
 git_clone_or_update "https://github.com/danielmiessler/SecLists" "$SECLISTS_DIR"
 
-pip_install_if_missing pwncat "git+https://github.com/calebstewart/pwncat.git"
+# Stays on pipx deliberately, and this one is a trap worth spelling out:
+# Kali ships a package literally called `pwncat`, but it is cytopia/pwncat
+# ("netcat on steroids"), a completely unrelated tool to calebstewart/pwncat
+# (the post-exploitation platform wanted here). Confirmed against Kali's
+# package index, the Homepage field names cytopia. Installing the apt package
+# would silently give you the wrong program under the right name.
+log_info "pwncat (calebstewart) - NOT the cytopia/pwncat in Kali's repos"
+pipx_install_if_missing pwncat "git+https://github.com/calebstewart/pwncat.git"
 
 log_info "gimmeSH"
 git_clone_or_update "https://github.com/A3h1nt/gimmeSH" /opt/_Tools/gimmeSH
